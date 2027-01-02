@@ -18,11 +18,11 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 
 /** A module may import only from a lower layer, and none may outgrow its ceiling. */
 const MODULES = {
-  "base.py": [0, 169], "risk.py": [0, 217],
+  "base.py": [0, 169], "risk.py": [0, 200],
   "schema.py": [1, 150], "proc.py": [1, 310],
   "gitio.py": [2, 441], "leak.py": [2, 330], "config.py": [2, 174], "receipts.py": [2, 599], "backends/__init__.py": [2, 135],
   "view.py": [3, 530], "policy.py": [3, 1011], "backends/claude.py": [3, 436], "backends/codex_app_server.py": [3, 700],
-  "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 581], "runs.py": [3, 190],
+  "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 579], "runs.py": [3, 190],
   "align.py": [4, 257], "waive.py": [4, 206], "review.py": [4, 685], "doctor.py": [4, 228], "outcome.py": [4, 278], "work.py": [4, 990],
   "ship.py": [5, 566], "retro.py": [5, 719], "status.py": [5, 348],
   "dashboard.py": [6, 337],

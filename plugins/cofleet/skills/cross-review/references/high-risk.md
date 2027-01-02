@@ -1,17 +1,19 @@
 # A change of high risk
 
-`verify` prints why the risk is high. The reasons come from the paths and the size of the diff, from `high_risk_paths` in
-`.cofleet.json` of the target branch, and from every `--risk high` that was ever said about this work.
+`verify` prints why the risk is high. The reasons come from the paths, from `high_risk_paths` in `.cofleet.json` of the target
+branch, and from every `--risk high` that was ever said about this work. A path is a reason when a mistake there is one that nobody
+can take back, also when the file is deleted. How large a change is plays no part: for that `verify` has its notes
+`oversized_pr_warning` and `design_advised`.
 
 ## What it needs
 
 | | Who | What counts |
 |---|---|---|
-| First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After one a delta run [is enough](#when-a-delta-run-is-enough) |
-| Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after one by Codex its delta run [is enough](#when-a-delta-run-is-enough) |
+| First vote | Claude Code | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After one a delta run [is enough](#when-a-delta-run-is-enough) |
+| Second vote | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | one blind run that covers every changed file, [at this tree or at one before it](#one-look-of-the-second-family) |
 
-Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target. Neither says that anything
-was tested: that is for the required checks of the target branch.
+The first vote is for exactly the tree of `HEAD`, and for the whole change since it left the target. Neither says that anything was
+tested: that is for the required checks of the target branch.
 
 ### Who wrote it, and who may approve it
 
@@ -32,9 +34,9 @@ What follows from that:
 - **`high`, second approval:** a family that wrote nothing. A critic on Gemini does not count for what Gemini wrote while
   Codex can be asked. When no such family is left, its vote counts all the same, and `verify` notes
   `independence: session_only`: tell the user.
-- **`routine`:** one blind approval of a family that wrote nothing, or after a blind review
-  [its delta run](#when-a-delta-run-is-enough). When nobody can be asked but authors, two different families have to approve,
-  both blindly.
+- **`routine`:** one blind approval of a family that wrote nothing. Once such a family has read the change blind,
+  [a delta run](#when-a-delta-run-is-enough) does for the states after that: its own, or one of Claude Code, also when Claude
+  wrote the change. When nobody can be asked but authors, two different families have to approve, both blindly.
 
 A family can be asked when it is Claude Code, the family of the host unless the settings switch it off, or Codex when it is
 installed, switched on, and not [taken back](./backends.md#a-no-from-before) by the user.
@@ -53,8 +55,8 @@ then: one of Codex and one of the critic of the host, and not both of families t
    the other.
 3. [Dispute](#when-a-finding-is-disputed) what is no defect while the tree is still the same. Mend the rest, all at once, and
    commit.
-4. Now, on the new tree and side by side: one `--delta` run by each CLI family that has [looked blindly](#when-a-delta-run-is-enough),
-   among them the one that [may close the findings](#findings-that-stay-open), or a fresh blind review by the critic of the host.
+4. Now, on the new tree, one `--delta` run of Claude Code. It settles every `high` finding, whoever raised it, and is the first vote.
+   A `critical` one of Codex also takes a `--delta` run of Codex ([who closes what](#findings-that-stay-open)).
 5. Run the build and the tests of the repository on that tree yourself. No receipt says that you did, so tell the user what you ran.
 6. `verify`. Its `next_actions` name whoever is missing, with the `mode` of the run.
 
@@ -67,25 +69,43 @@ Before the CLI spends anything, it looks whether a second approval is possible a
 `independent_reviewer_unavailable`. Tell the user; do not lower the risk. When the user waives `second_family_missing` for
 this tree, or lets one of the two review again, the CLI reviews it all the same.
 
+## One look of the second family
+
+Codex, or the critic of the host without it, reads the change blind once. That look stands as the second vote for every later tree,
+in however many rounds, whether it approved or asked for changes: what it found holds by itself until it is settled. It is asked
+once more only when
+
+- it raised a `critical` finding. It settles that by its own `--delta` run, and gives no other vote by it;
+- any run has said `redesign_required` since its look began, or ever of the very tree of that: the new approach has to be read blind;
+- the merge base has moved, as after a rebase. That the target alone went on changes nothing;
+- a file that makes the risk high came in that it has not read. Any other file may come in;
+- its look does not count: it failed, left a changed file unread, was one of a merged lane, or asked for changes without naming any.
+
+Once the user has [taken Codex back](./backends.md#a-no-from-before), its look counts no more, and the critic of the host has to look.
+
+`verify` notes `second_vote: the one blind look …, at another tree of this work`, and `ship` records its receipt with the delivery.
+What that look could not read is no gap of this tree: the run of Claude Code has to read every changed file of it.
+
 ## When a delta run is enough
 
-A family reads the change blind once. After that a clean CLI delta run is its vote, however much has changed since and in
-however many rounds: it still reads every patch whole. All of this has to hold:
+After its blind review a clean delta run of Claude Code is its vote, however much has changed since and in however many rounds: it
+still reads every patch whole. All of this has to hold:
 
-- The run is one of Claude Code (`tool_exact`) or of Codex (`shell_heuristic`), and never of the host. It approves exactly the
-  tree of `HEAD`: every open finding is settled, nothing new blocks, every changed file was read whole, and there is no gap, neither
-  a material one that it names nor a file that the snapshot could not show.
-- The latest blind review of its own family read every changed file, began from the merge base that the change has now, and ended
-  before the delta run began. What it found or left open plays no part, and no older one takes its place. That of a merged
-  lane does not count: nobody has read blind what the lanes are together.
+- It approves exactly the tree of `HEAD`: every open finding is settled, nothing new blocks, every changed file was read whole, and
+  there is no gap, neither a material one that it names nor a file that the snapshot could not show. What the user has waived, or a
+  dispute on this tree has shown to be none, counts as settled, so one waiver for its one finding is enough.
+- The latest blind review of Claude Code read every changed file, began from the merge base that the change has now, and ended before
+  the delta run began. What it found or left open plays no part, and no older one takes its place. That of a merged lane does not
+  count: nobody has read blind what the lanes are together.
 - No run of any mode or family has said `redesign_required` since that blind review began, or ever of its very tree. What became
-  of that finding changes nothing: the new approach has to be read blind.
-- **`routine`:** its family wrote no part of the change. Then it is the whole vote.
-- **`high`:** the other vote is there on this very tree, as a blind approval of the whole change or as the delta run of the other
-  CLI family. Claude gives the first one and Codex the second. No waiver completes such a pair.
+  of that finding changes nothing.
+- **`routine`:** the blind review that it goes by may also be that of another family that wrote no part of the change, and has to be
+  when Claude wrote one. A delta run of Codex counts here too, after its own blind review of what others wrote.
+- **`high`:** it is the first vote. The [look of the second family](#one-look-of-the-second-family) is the other one, and each of
+  them may be waived by itself.
 
-`verify` then notes `first_vote: delta run …, after the blind review …` or `second_vote: …`, and `ship` records the receipts. A
-blind approval of the same tree counts ahead of a delta run.
+`verify` then notes `first_vote: delta run …, after the blind review …`, and `ship` records the receipts. A blind approval of the
+same tree counts ahead of a delta run and of a look from before.
 
 `review --delta` also runs when nothing was ever found, as after a fix for a failed check alone, while it can still give a vote that is
 missing. Without that, and with nothing open, it is refused (`nothing_to_recheck`). One that left a gap or was refused by the
@@ -142,8 +162,10 @@ A delta run and a blind one may go on at the same time for one tree. A second on
 | `medium` | is advice | is advice |
 | `minor` | holds nothing | holds nothing |
 
-The severity follows the impact: lost data, holes in authorization, leaked secrets, a way around isolation and corruption by
-concurrency are at least `high`, also when they are only suspected.
+The severity follows the impact. What nobody can take back is `critical`, also when it is only suspected: lost or corrupted data, a
+way around security, authentication or authorization, a leaked secret, a breach of isolation. Every other defect is at most `high`,
+and so is a trade-off of the design. The word of the reviewer counts: the CLI cannot see whether a `high` one should have been
+`critical`, so look at each `arbitrated` note yourself.
 
 `verify` lists advice as `advisory: medium, <evidence>: …`, for as long as the tree or the file is as it was. No delta run is
 asked about `medium` findings (including legacy receipts written before `medium` became advisory).
@@ -154,15 +176,20 @@ Look at each one yourself, and tell the user which you left, and why.
 | The delta run says | When it closes the finding |
 |---|---|
 | `fixed` | when the code was changed since it was found, in its file or elsewhere, and that change is still there |
-| `withdrawn` | when the file of the finding was changed since, and still is. The family that raised it may also take it back when only something else was changed, such as a test that shows them better. On the same code it takes a [dispute](#when-a-finding-is-disputed) |
+| `withdrawn` | when the file of the finding was changed since, and still is. Who may close it alone may also take it back when only something else was changed, such as a test that shows them better. On the same code it takes a [dispute](#when-a-finding-is-disputed) |
 | `open` | not at all |
 
 Whose word it is counts as well:
 
 | Severity | Who closes it |
 |---|---|
-| `critical`, `high` | the family that raised it, or two other families that both say `fixed`. `withdrawn` only the family that raised it |
+| `high` | Claude Code alone, whoever raised it and whoever wrote the change. When Claude cannot be asked or refused this tree, as `critical` |
+| `critical` | the family that raised it, or two other families that both say `fixed`. `withdrawn` only the family that raised it |
 
+- **The word of Claude Code on a `high` finding is the last one.** It silences what others say of the same code, before or after it,
+  also when it is `open`. That takes a run of the CLI that shows what it read, names its model and is not unsound. A report of the
+  host never has that power, whatever family it names. Somebody who finds it `open` in a later state is heard until Claude has looked
+  at that one too. The other rules are for `critical` findings, and for `high` ones that Claude has not settled.
 - **Every family has one word for a tree, its last.** When they do not agree, the strictest counts: `open` before `withdrawn`
   before `fixed`. Which run ended first plays no part, so two that go on side by side give the same result in either order. A
   status that the CLI does not know is taken for `open`. Of the models of no named family (`other`) each has a word of its own.
@@ -194,7 +221,9 @@ such a run found is kept in its receipt, and still holds nothing: nobody knows w
 
 - **Only `withdrawn` settles anything,** with a rationale of at least 20 characters. `fixed` and a withdrawal without a reason are
   taken for `open`, and a run with a material gap (`REVIEW_UNSOUND`) withdraws nothing serious.
-- **`critical` and `high`** take the family that raised the finding and one more named family that wrote no part of the change. When
+- **A `high` finding** takes Claude Code alone, also when whoever raised it says `open`. When that was another family, and it has not
+  taken the finding back, `verify` notes `arbitrated: f-… (high, raised by …) withdrawn by claude in r-…`. Tell the user.
+- **A `critical` one** takes the family that raised it and one more named family that wrote no part of the change. When
   the first cannot be asked on this computer, two such families do. One `open` keeps the finding, whoever said it and however
   many others think otherwise. (`medium` findings are advisory-only and require no dispute.)
 - **One round for a finding on a tree.** A reviewer that has answered is refused with `nothing_to_recheck`. A run that failed was

@@ -633,7 +633,7 @@ class Lanes(sup.RepoCase):
         uids = self.review(self.lane, found=[sup.finding(file="src/lane.py")])
         found = self.look()
         self.assertEqual(found["next_actions"], self.verify()["next_actions"])
-        self.assertEqual([one["action"] for one in found["next_actions"]], ["fix_findings", "run_dispute_round", "run_dispute_round"])
+        self.assertEqual([(one["action"], one.get("reviewer")) for one in found["next_actions"]], [("fix_findings", None), ("run_dispute_round", "claude")])
         self.assertEqual(found["next_actions"][0]["findings"], uids)
 
 

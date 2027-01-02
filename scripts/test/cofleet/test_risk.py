@@ -42,17 +42,19 @@ class Rules(unittest.TestCase):
             "deps_lock": (["yarn.lock", "Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum", "gradle.lockfile"],
                           ["src/lockfile.ts", "go.summary"]),
             "infra": (["main.tf", "env/prod.tfvars", "k8s/app.yaml", "deploy/helm/values.yaml"], ["src/tf.py", "k8s.md"]),
-            "plugin": ([".claude-plugin/plugin.json", "x/.codex-plugin/plugin.json", "hooks.json", "hooks/pre.py", ".husky/pre-push", ".githooks/x",
-                        ".mcp.json", "mcp_config.json", ".claude/settings.local.json", "skills/a/SKILL.md", "agents/critic.md", "rules/a.md",
-                        "skills/a/prompts/x.md", ".cofleet.json", "schemas/a.json"],
-                       ["src/plugin.py", "docs/skills.md", ".claude/notes.json", "agents/critic.py"]),
+            "plugin": ([".claude-plugin/plugin.json", "x/.codex-plugin/plugin.json", "hooks.json", "hooks/pre.py", "hooks/a/pre.ts.sh", ".husky/pre-push",
+                        ".githooks/x", ".githooks/x.ts", ".mcp.json", "mcp_config.json", ".claude/settings.local.json", ".cofleet.json", "schemas/a.json"],
+                       ["src/plugin.py", "docs/skills.md", ".claude/notes.json", "agents/critic.py", "src/hooks/useCart.ts", "src/hooks/cart/useCart.tsx",
+                        "hooks/useCart.jsx", "skills/a/SKILL.md", "agents/critic.md", "rules/a.md", "skills/a/prompts/x.md"]),
             "security": (["CODEOWNERS", ".github/CODEOWNERS", "policy.rego", "a.cedar", "config/security.yml", "app-auth.json", "rbac.prod.toml"],
                          ["author.json", "retry-policy.yaml", "locales/auth.json"]),
             "surface": (["src/auth.ts", "src/UserAuthService.java", "lib/oauth2/client.go", "db/migrations/1.sql", "src/lock.rs", "src/JWTVerifier.kt",
                          "src/password-reset.ts", "src/concurrency/pool.py", "src/consensus/raft.go", "src/replication_log.rs",
-                         "src/protocol/frame.ts", "src/codec/varint.kt", "api/events.proto", "events/order.avsc"],
+                         "src/protocol/frame.ts", "src/codec/varint.kt", "api/events.proto", "events/order.avsc", "db/schema.sql", "db/seed.sql",
+                         "prisma/main.prisma", "api/cart.graphql", "rpc/cart.thrift", "src/UserSchema.kt", "src/persistence/cart.py", "src/StateMachine.kt"],
                         ["src/author.ts", "src/blocked.ts", "docs/auth.md", "test/auth.test.ts", "src/blockchain.go",
-                         "docs/events.proto.md", "test/events.proto", "src/prototype.py"]),
+                         "docs/events.proto.md", "test/events.proto", "src/prototype.py", "test/fixture.sql", "docs/schema.md", "src/schematic.py",
+                         "src/state_machine.py"]),
         }
         for reason, (hits, misses) in table.items():
             for path in hits:
@@ -81,12 +83,14 @@ class Rules(unittest.TestCase):
             self.assertEqual(diff_risk_floor([change(path)]), ("routine", []), path)
 
     def test_what_a_rule_names_whatever_kind_of_file_it_is(self):
-        """Also where they are no production: a skill is a document, and tells an agent what to do."""
-        for path, production in (("skills/a/SKILL.md", False), ("Agents/Critic.md", False), ("skills/a/prompts/x.md", False), ("tests/hooks/pre.py", False),
+        """Also where they are no production."""
+        for path, production in (("schemas/notes.md", False), ("tests/hooks/pre.py", False),
                                  (".github/workflows/ci.yml", True), ("Package.json", True), ("yarn.lock", True), ("env/prod.TF", True), ("CODEOWNERS", True)):
             self.assertEqual((is_ruled(path), is_production(path)), (True, production), path)
-        # What is risky for another reason is no matter of a rule: its words, the name of its settings, or what the repository says.
-        for path in ("docs/a.md", "README.md", "src/a.py", "test/a.py", "src/auth.ts", "config/security.yml", "logo.png", "skills/a/notes.md"):
+        # What is risky for another reason is no matter of a rule: its words, the name of its settings, or what the repository says. What agents are
+        # told can be taken back, so a repository that wants a second family for that says so.
+        for path in ("docs/a.md", "README.md", "src/a.py", "test/a.py", "src/auth.ts", "config/security.yml", "logo.png", "skills/a/notes.md",
+                     "skills/a/SKILL.md", "Agents/Critic.md", "skills/a/prompts/x.md", "rules/a.md"):
             self.assertFalse(is_ruled(path), path)
 
     def test_what_only_people_read(self):
@@ -125,30 +129,26 @@ class Rules(unittest.TestCase):
         self.assertEqual(reasons(change("bin/tool", binary=True)), {"binary_code"})
         self.assertEqual(reasons(change("logo.png", binary=True), change("a.woff2", binary=True)), set())
 
-    def test_size_begins_behind_400_lines_in_however_many_files(self):
-        self.assertEqual(reasons(change("src/a.py", 300, 100)), set())
-        self.assertEqual(reasons(change("src/a.py", 300, 101)), {"size"})
-        for count in (7, 8, 40):
-            self.assertEqual(reasons(*[change("src/%d.py" % n, 10) for n in range(count)]), set(), count)
-        self.assertEqual(reasons(*[change("src/%d.py" % n, 10) for n in range(41)]), {"size"})
-        two = [change("%s/%d.py" % (unit, n), 20) for unit in ("lib", "src") for n in range(4)]
-        self.assertEqual(reasons(*two), set(), "eight files of two modules")
-        self.assertEqual(reasons(*two, change("app/a.py")), {"cross_module"}, "and a third module")
-
-    def test_units(self):
-        self.assertEqual(reasons(change("a/x.py", 50), change("b/x.py", 50), change("c/x.py", 1)), {"cross_module"})
-        self.assertEqual(reasons(change("a/x.py", 50), change("b/x.py", 49), change("c/x.py", 1)), set())
-        self.assertEqual(reasons(change("a/x.py", 99), change("b/x.py", 99)), set())
-        self.assertEqual(reasons(*[change("packages/%s/x.py" % name, 40) for name in "abc"]), {"cross_module"})
-        self.assertEqual(reasons(*[change("src/%s/x.py" % name, 40) for name in "abc"]), set())
-
-    def test_documents_and_tests_are_no_production(self):
-        self.assertEqual(reasons(change("docs/a.md", 5000), change("test/a.py", 5000), change("src/test/java/A.java", 5000), change("a.spec.ts", 900)), set())
-        self.assertEqual(reasons(change("src/main/kotlin/app/spec/Spec.kt", 5000)), {"size"})
-        self.assertIn("plugin", reasons(change("skills/a/SKILL.md")))
+    def test_neither_its_size_nor_the_modules_that_it_touches_make_a_change_risky(self):
+        """What can be taken back by a revert is routine, however much of it there is. `verify` advises to split it, or to design it first."""
+        for name, changes in (
+            ("one large file", [change("src/a.py", 3000, 2000)]), ("many files", [change("src/%d.py" % n, 100) for n in range(50)]),
+            ("5000 lines in four modules", [change("packages/%s/x.py" % unit, 1250) for unit in "abcd"]),
+            ("a deletion", [change("src/old.py", 0, 900, status="D", new="000000")]), ("production by its source set", [change("src/main/kotlin/app/spec/Spec.kt", 5000)]),
+            ("documents and tests", [change("docs/a.md", 5000), change("test/a.py", 5000), change("src/test/java/A.java", 5000), change("a.spec.ts", 900)]),
+            ("what agents are told", [change("skills/a/SKILL.md", 900), change("agents/critic.md", 900)]),
+        ):
+            self.assertEqual(diff_risk_floor(changes), ("routine", []), name)
 
     def test_a_file_that_is_deleted_counts(self):
-        self.assertEqual(reasons(change(".github/workflows/ci.yml", 0, 9, status="D", new="000000")), {"ci"})
+        """To take a guard away is the dangerous case."""
+        def gone(path):
+            return change(path, 0, 9, status="D", new="000000")
+
+        for path, expected in ((".github/workflows/ci.yml", "ci"), ("src/auth.ts", "surface"), ("go.sum", "deps_lock"), ("db/migrations/1.py", "surface"),
+                               ("db/schema.sql", "surface"), ("hooks/pre.py", "plugin")):
+            self.assertEqual(reasons(gone(path)), {expected}, path)
+        self.assertEqual(reasons(gone("src/billing/a.py"), globs=["src/billing/**"]), {"repo_rule"})
 
     def test_the_repository_adds_its_own(self):
         self.assertEqual(reasons(change("AGENTS.md"), globs=["AGENTS.md"]), {"repo_rule"})

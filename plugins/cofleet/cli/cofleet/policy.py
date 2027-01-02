@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from cofleet import risk as risk_mod
 from cofleet.base import SwarmError
 from cofleet.receipts import (
-    DISPUTE_PROMPT, FAILED, SERIOUS, blocking, changed, is_closed, is_legacy_medium_only, is_same_spot, is_taken_back, relates, said_here,
+    DISPUTE_PROMPT, FAILED, FINAL_RULES, SERIOUS, blocking, changed, is_closed, is_legacy_medium_only, is_same_spot, is_taken_back, last_word, relates, said_here,
 )
 from cofleet.risk import highest
 
@@ -18,7 +18,7 @@ LIFT, MAX_LIFTS = 2, 2  # by how many blocking trees a design for a rework lifts
 REWORK_GUIDE = "guide/rework.md"  # in input_sha256 of an architect run with --mode rework
 TOTAL_RUNS = 3  # times the cap, for runs of every kind: also what costs nothing must not go on for ever
 OVERSIZED_LINES, OVERSIZED_FILES = 1500, 25
-ARCH_SURFACES = frozenset(("surface", "security", "cross_module", "plugin", "infra"))
+ARCH_SURFACES = frozenset(("surface", "security", "plugin", "infra"))
 TRANSIENT = frozenset(("api_error", "rate_limited"))
 WAIVABLE = frozenset((
     "open_blocking", "partial_review", "review_missing", "second_family_missing", "coverage_gap", "rework_cap", "run_cap", "risk_floor",
@@ -148,9 +148,10 @@ class Lineage:
         ]
 
     def open_gaps(self, vote: dict) -> list:
-        """What a vote leaves open. A waiver is about the gaps that the user was shown, and not about those of an approval that came after it."""
-        waivers = self.waived("coverage_gap", vote["created_ns"])
-        return [gap for gap in gaps_of(vote["body"]) if not any(_lets_go(waiver["body"].get("gaps"), vote["id"], gap) for waiver in waivers)]
+        """What a vote on this very tree leaves open: a look at another one is no word on what could be read here. A waiver is about the gaps
+        that the user was shown, and not about those of an approval that came after it."""
+        waivers, gaps = self.waived("coverage_gap", vote["created_ns"]), gaps_of(vote["body"]) if self.same_tree(vote) else []
+        return [gap for gap in gaps if not any(_lets_go(waiver["body"].get("gaps"), vote["id"], gap) for waiver in waivers)]
 
     def raises(self, hold: str) -> int:
         """By how much a cap was lifted for this branch itself. That holds across commits, not from a merged lane."""
@@ -189,14 +190,16 @@ class Lineage:
                 if uid not in let_go and self._closed(uid, review)]
 
     def _closers(self, finding: dict, review: dict, said: dict) -> list:
-        """Who has to look again at a finding whose code has changed: they who raised it, or else as many others as may close it together."""
+        """Who has to look again at a finding whose code has changed: Claude alone at a `high` one, unless it refused this tree. Else they who
+        raised it, or as many others as may close it together."""
+        free = {name: family for name, family in self.reviewers.items() if family not in said and (name != "claude" or not self.is_refused())}
+        if "claude" in free and finding["severity"] == "high":
+            return ["claude"]
         own = review["body"]["family"]
-        raiser = [name for name, family in self.reviewers.items() if family == own and own not in said]
-        if raiser:
-            return raiser[:1]
-        others = [name for name, family in self.reviewers.items() if family not in {own, *self.authors, *said}]
-        wanted = (2 if finding["severity"] in SERIOUS else 1) - len(set(said) - {own, "other", *self.authors})
-        return others[:wanted] if 0 < wanted <= len(others) else []
+        raiser = [name for name, family in free.items() if family == own]
+        others = [name for name, family in free.items() if family not in {own, *self.authors}]
+        wanted = 2 - len(set(said) - {own, "other", *self.authors})
+        return raiser[:1] or (others[:wanted] if 0 < wanted <= len(others) else [])
 
     def routed(self) -> list:
         """[(uid, finding, the review that raised it, what was said of it here, who can close it by a normal delta run)] of what is open. One that
@@ -223,12 +226,15 @@ class Lineage:
         return review["body"]["outcome"] == "changes_requested" and bool(found) and all(self.is_none(uid, review) for uid, _ in found)
 
     def is_waived_clear(self, review: dict) -> bool:
-        """Whether every blocking finding of a same-tree review was withdrawn or explicitly waived by the user, so it counts as an approval."""
-        found = blocking(review)
+        """Whether all that a review of this very tree holds against it was let go by the user or withdrawn here in a dispute, so it counts as an
+        approval: what it found, and what it left open of older findings. That another run calls one of these `fixed` is no such answer."""
+        raised, now, let_go = {uid: one for one in self.reviews for uid, _ in blocking(one)}, self.situation, self._let_go()
+        said = (review["body"]["report"] or {}).get("prior_dispositions", ())
+        found = [uid for uid, _ in blocking(review)] + [entry["uid"] for entry in said if entry["status"] == "open"]
         if not (self.same_tree(review) and review["body"]["outcome"] == "changes_requested" and found):
             return False
-        waived = {uid for w in self.waived("open_blocking") for uid in w["body"]["finding_uids"]}
-        return all(uid in waived or self.is_none(uid, review) for uid, _ in found)
+        return all(uid in let_go or (uid in raised and raised[uid]["body"]["outcome"] != "redesign_required" and is_taken_back(
+            uid, raised[uid], now.receipts, self.authors, self.reachable, now.file_blobs, self.now)) for uid in found)
 
     def _is_merged_sublane(self, receipt: dict) -> bool:
         """Whether a receipt is about a lane that came to this branch by a merge. Nothing else brings a commit of a lane here, so a state that has
@@ -267,9 +273,7 @@ class Lineage:
 
     def _designed(self) -> set:
         """After how many blocking trees there was a design for a rework each time, none of them being no reason for one."""
-        began: dict = {}
-        for tree, _, at in self._blocks():
-            began.setdefault(tree, at)
+        began = {tree: at for tree, _, at in reversed(self._blocks())}  # the first time that each was held
         return {sum(1 for at in began.values() if at < made) for made in self._own_reworks()} - {0}
 
     def rework_limit(self) -> int:
@@ -336,22 +340,23 @@ class Lineage:
             return self._apart(votes)
         return [r for r in votes if (r["body"]["source"], r["body"]["read_evidence"]) == ("cli", "tool_exact") and r["body"]["observed_model"] is not None]
 
-    def _whole_first_votes(self) -> list:
-        """Those of Claude Code on high risk that saw all of the change, beside which a delta run of Codex can stand."""
-        return [vote for vote in self.first_votes("high") if vote["body"]["family"] == "claude" and self._approves(vote, partial=False)]
-
     def second_votes(self, family: str) -> list:
         """Blind approvals of another named family than the one of the first vote."""
         return self._apart([r for r in self.approvals() if r["body"]["family"] in NAMED - {family} and self._is_wanted(r)], family)
 
-    def _whole_second_votes(self, family: str) -> list:
-        """Those of them that saw all of the change. Beside a delta run a part does not do, also when the user has let it go."""
-        return [vote for vote in self.second_votes(family) if self._approves(vote, partial=False)]
+    def looks(self) -> list:
+        """The one blind look of each other family than Claude at another tree of this work, which stands here too. Each file that makes the risk high
+        has to be among those that it read, and who asked for changes without naming any has approved nothing. What it found holds by itself."""
+        risky = {reason.partition(": ")[2] for reason in self.situation.floor[1]}.intersection(change["path"] for change in self.now["changed"])
+        found = [look for look in map(self.blind_anchor, sorted(NAMED - {"claude"})) if look and not self.same_tree(look)
+                 and risky <= {change["path"] for change in look["subject"]["changed"]}
+                 and (look["body"]["outcome"] == "approved" or any(entry["blocking"] for entry in look["body"]["finding_index"]))]
+        return self._apart(found, "claude")
 
     def blind_anchor(self, family: str | None) -> dict | None:
-        """The latest blind review by the CLI with a family, of whatever state of this work but not of a merged lane, when a delta run of that
-        family may build on it. There is none when that one began from another merge base, or when any run wanted a redesign of its very tree or
-        since it began: an older one that would fit does not know what it has seen."""
+        """The latest blind review with a family, of whatever state of this work but not of a merged lane, when what comes later may build on
+        it. There is none when that one began from another merge base, or when any run wanted a redesign of its very tree or since it began: an
+        older one that would fit does not know what it has seen."""
         blind = [r for r in self.reviews if _has_read(r, "blind", family) and not self._is_merged_sublane(r)]
         last = max(blind, key=self._started_ns, default=None)
         if not last or not self._is_whole(last) or not self._is_wanted(last):
@@ -360,58 +365,50 @@ class Lineage:
                       r["created_ns"] > self._started_ns(last) or r["subject"]["head_tree"] == last["subject"]["head_tree"]) for r in self.reviews)
         return None if is_void else last
 
+    def builds_on(self, family: str | None) -> dict | None:
+        """The blind review that a delta run of a family goes by: its own. On routine risk that is none for who wrote the change, but there a run
+        of Claude may stand on the look of a family that did not."""
+        is_high = self.risk()[0] == "high"
+        own = self.blind_anchor(family) if is_high or family not in self.authors else None
+        if own or is_high or family != "claude":
+            return own
+        return _best([look for look in self.looks() if look["body"]["family"] not in self.authors])
+
     def _full_deltas_here(self, family: str | None) -> list:
         """The delta runs of a family that came to a verdict on all of this very tree. The first of them is its one try for a vote here."""
         return [r for r in self.reviews if self.same_tree(r) and r["body"]["run_id"] in self.full_deltas and _has_read(r, "delta", family)]
 
     def _settles(self, review: dict, family: str) -> bool:
-        """Whether a delta run of a family approves this very tree, and all of the change, without a gap. No waiver stands in for that, and
+        """Whether a delta run of a family approves this very tree, and all of the change, without a gap. No waiver of a gap stands in for that, and
         neither does a run that was only asked about the old findings, or a second try. The blind review that it builds on had ended before it
         began: a later one is not what this run had to go by. How much has changed since plays no part."""
-        body, anchor = review["body"], self.blind_anchor(family)
+        body, anchor = review["body"], self.builds_on(family)
         is_first = not any((self._started_ns(r), r["id"]) < (self._started_ns(review), review["id"]) for r in self._full_deltas_here(family))
-        is_clean = (_has_read(review, "delta", family) and body["outcome"] == "approved"
+        is_clean = (_has_read(review, "delta", family) and (body["outcome"] == "approved" or self.is_waived_clear(review))
                     and body["observed_model"] is not None and not gaps_of(body) and not _said_gaps(body))
         is_full = body["run_id"] in self.full_deltas and self._is_whole(review) and self.same_tree(review)
         is_built = anchor is not None and self._started_ns(review) >= anchor["created_ns"]
         return is_first and is_clean and is_full and is_built and self._started_ns(review) > self._rework_ns() and self._is_wanted(review)
 
     def settling_votes(self, family: str | None) -> list:
-        """The delta runs of a family that can be a vote: on high risk each beside one of another family."""
+        """The delta runs of a family that can be a vote. On high risk that is the first one alone, for the look of another family stands."""
         return [review for review in self.reviews if self._settles(review, family)]
 
     def awaits_delta(self, family: str | None) -> bool:
         """Whether a delta run of a family could give a vote that this tree does not have yet, also when nothing is open any more, or never was.
-        Where a blind one of the whole change has the place already, votes() would not ask for it. A family is asked once on a tree: when its
-        run was no vote, as with a gap, or it refused, a blind one is next."""
-        risk, anchor = self.risk()[0], self.blind_anchor(family)
+        On high risk only one of Claude can: who has looked once is not asked for that again, and a look that does not stand has to be a blind one.
+        A family is asked once on a tree: when its run was no vote, as with a gap, or it refused, a blind one is next."""
+        anchor, risk = self.builds_on(family), self.risk()[0]
         if not anchor or self.same_tree(anchor) or self._full_deltas_here(family) or self.is_refused(family):
             return False
-        if risk != "high":
-            return family not in self.authors and not self.votes(risk)[0]
-        has_blind = self._whole_first_votes() if family == "claude" else self._whole_second_votes("claude")
-        is_done = has_blind or self.is_refused() or self.waived("second_family_missing") or self.is_settled(risk)
-        return not is_done and self._can_pair_delta(family, risk)
+        return (family == "claude" or risk != "high") and not self.votes(risk)[0]
 
-    def _can_pair_delta(self, family: str | None, risk: str) -> bool:
-        """Whether a delta run of a family could be one of two votes. One of Codex needs a vote of Claude Code on the whole change beside it, which
-        is there or still to come: none comes once the user let that go, or a part of it. An author gives none while another family can."""
-        if family == "claude":
-            return True
-        is_awaited = not self.waived("review_missing") and not self.first_votes(risk)
-        is_apart = family not in self.authors or not (self.reachable - self.authors - {"claude"})
-        return is_apart and (is_awaited or bool(self._whole_first_votes()))
-
-    def _lone_delta(self) -> dict | None:
-        """The delta run that approves a routine change alone. An author never does, also when nobody else can look: that takes two blind ones."""
-        return _best([r for r in self.reviews if r["body"]["family"] not in self.authors and self._settles(r, r["body"]["family"])])
-
-    def _pair_with_delta(self) -> tuple | None:
-        """The votes when a delta run has to stand for one or for both, or None. One of Codex can only be the second: what it read is told
-        by its commands, and not known for certain. Each of the two has seen all of the change, also when the user has let a part go."""
-        first = self._whole_first_votes() or self.settling_votes("claude")
-        second = self._whole_second_votes("claude") or self._apart(self.settling_votes("openai"), "claude")
-        return (_best(first), _best(second)) if first and second else None
+    def _lone_delta(self) -> tuple:
+        """(delta run, look): what approves a routine change when no blind review of this tree does. A run that goes by the look of another family
+        is relied on together with that one."""
+        run = _best([r for r in self.reviews if self._settles(r, r["body"]["family"])])
+        look = self.builds_on(run["body"]["family"]) if run else None
+        return run, look if look and look["body"]["family"] != run["body"]["family"] else None
 
     def is_refused(self, family: str | None = "claude") -> bool:
         """Whether a family refused to look at this very tree."""
@@ -429,16 +426,17 @@ class Lineage:
 
     def votes(self, risk: str) -> tuple:
         """(first, second): the votes that are relied on, None for one that is missing or that the risk does not ask for. Whatever is
-        said of a vote, its gaps as well as its name, is said of these. A delta run stands only where no blind one of the whole change
-        does, so that it never hides what such a one has left open. Where only authors can look, a routine change takes two families."""
+        said of a vote, its gaps as well as its name, is said of these. A delta run, and a look at another tree, stand only where no blind
+        approval of this one does, so that they never hide what such a one has left open. Where only authors can look, a routine change takes two."""
         found = self.first_votes(risk)
         first = _best(found)
         if risk != "high":
             is_apart = not first or first["body"]["family"] not in self.authors
             second = None if is_apart else _best([vote for vote in found if vote["body"]["family"] != first["body"]["family"]])
-            return (first, second) if first and (is_apart or second) else (self._lone_delta(), None)
-        second = _best(self.second_votes(first["body"]["family"] if first else "claude"))
-        return (first, second) if first and second else self._pair_with_delta() or self._pair_after_refusal() or (first, second)
+            return (first, second) if first and (is_apart or second) else self._lone_delta()
+        first = first or _best(self.settling_votes("claude"))
+        second = _best(self.second_votes(first["body"]["family"] if first else "claude")) or _best(self.looks())
+        return (first, second) if first and second else self._pair_after_refusal() or (first, second)
 
     def is_settled(self, risk: str) -> bool:
         """Whether this very tree has every vote that its risk needs, none of them leaves a gap that nobody let go, and no finding is open."""
@@ -489,10 +487,12 @@ def _lets_go(named: list | None, vote_id: str, gap: str) -> bool:
 
 
 def _has_read(review: dict, mode: str, family: str | None) -> bool:
-    """Whether a run of the CLI with a family has read every changed file, as its backend can show that, and came to a verdict."""
-    body = review["body"]
-    is_one = family in DELTA_EVIDENCE and (body["source"], body["mode"], body["family"]) == ("cli", mode, family)
-    return is_one and body["read_evidence"] == DELTA_EVIDENCE[family] and not body["coverage"]["unread"] and body["outcome"] not in FAILED
+    """Whether a run with a family has read every changed file, as its backend can show that, and came to a verdict. The critic of the host can
+    show nothing, so only a blind review of it counts, and never for Claude: the host may claim any family."""
+    body, is_critic = review["body"], mode == "blind" and family in NAMED - {"claude"}
+    shown = {("cli", DELTA_EVIDENCE.get(family, "")), ("host", "self_report" if is_critic else "")}
+    is_one = (body["mode"], body["family"]) == (mode, family) and (body["source"], body["read_evidence"]) in shown
+    return is_one and not body["coverage"]["unread"] and body["outcome"] not in FAILED
 
 
 def _best(votes: list):
@@ -516,8 +516,7 @@ def _review_holds(line: Lineage, risk: str):
             ", ".join(sorted(line.authors)) or "nobody known")
         yield Hold("review_missing", "nothing approves this very tree yet; it needs a fresh blind review by the CLI" + wanted)
     if risk == "high" and not second and not line.waived("second_family_missing"):
-        yield Hold("second_family_missing", "a change of high risk needs a blind approval of a second family of models, that did not write it "
-                                            "as long as such a one can look")
+        yield Hold("second_family_missing", "a change of high risk needs a blind look of a second family of models, that did not write it while such a one can")
     by_vote = gaps_by_vote(line, risk)
     if by_vote:
         gaps = sorted({gap for own in by_vote.values() for gap in own})
@@ -532,11 +531,26 @@ def _notes_on_votes(line: Lineage, risk: str):
         yield "claude_refused_degraded: Claude refused to review this tree, so a blind review by Codex and one by the host stand for it"
     for slot, vote in (("first_vote", first), ("second_vote", second)):
         if vote and vote["body"]["mode"] == "delta":
-            yield "%s: delta run %s, after the blind review %s" % (slot, vote["body"]["run_id"], line.blind_anchor(vote["body"]["family"])["id"])
-    for vote in (v for v in (first, second) if v):
+            yield "%s: delta run %s, after the blind review %s" % (slot, vote["body"]["run_id"], line.builds_on(vote["body"]["family"])["id"])
+        elif vote and not line.same_tree(vote):
+            yield "%s: the one blind look %s, at another tree of this work" % (slot, vote["id"])
+    for vote in filter(None, (first, second)):
         said = _said_gaps(vote["body"])
-        if said:
+        if said and line.same_tree(vote):
             yield "not_checked_material: %s (%s)" % ("; ".join(said), vote["id"])
+
+
+def _arbitrated_notes(line: Lineage) -> list:
+    """What Claude has taken back by its final word alone: the family that raised it has not, so the user may want to look at that."""
+    now, found = line.situation, []
+    agreed = {(r["body"]["family"], entry["uid"]) for r in line.reviews if r["body"]["outcome"] not in FAILED
+              for entry in (r["body"]["report"] or {}).get("prior_dispositions", ()) if entry["status"] == "withdrawn"}
+    for uid, finding, raised in line.closed_findings():
+        own, (said, by) = raised["body"]["family"], last_word(uid, raised, now.receipts, line.authors, line.now, line.reachable, now.file_blobs)
+        is_final = said == "withdrawn" and FINAL_RULES in line.started_by_id.get(by["body"]["run_id"], by)["body"].get("input_sha256", ())
+        if is_final and finding["severity"] == "high" and own != "claude" and (own, uid) not in agreed:
+            found.append("arbitrated: %s (high, raised by %s) withdrawn by claude in %s" % (uid, own, by["id"]))
+    return found
 
 
 def _model_notes(line: Lineage, risk: str) -> list:
@@ -695,10 +709,6 @@ def base_warning(situation: Situation) -> str:
             "stands on count as its own" % (situation.recorded_target, situation.subject["target_ref"], situation.recorded_target))
 
 
-def _base_notes(situation: Situation) -> list:
-    return list(filter(None, [base_warning(situation)]))
-
-
 def evaluate(situation: Situation) -> Verdict:
     """Everything that still holds the change, all at once."""
     line = Lineage(situation)
@@ -711,7 +721,7 @@ def evaluate(situation: Situation) -> Verdict:
         holds.append(Hold("open_blocking", "; ".join(texts), tuple(uid for uid, _, _ in findings)))
     arch_holds, arch_notes = _architect_check(line)
     holds += [*_review_holds(line, risk), *rework_hold(line, risk), *arch_holds]
-    notes = _base_notes(situation) + list(_notes_on_votes(line, risk))
+    notes = [*filter(None, [base_warning(situation)]), *_notes_on_votes(line, risk), *_arbitrated_notes(line)]
     notes += ["disputed: every finding of review %s was withdrawn on this very tree, so it counts as an approval" % r["id"]
               for r in line.reviews if line.same_tree(r) and r["body"]["mode"] == "blind" and line.is_cleared(r)]
     notes += ["run %s ended without a result and still counts" % r["id"] for r in line.started
@@ -732,11 +742,9 @@ def waivable(situation: Situation) -> dict:
 
 def _can_dispute(uid: str, finding: dict, review: dict, situation: Situation) -> bool:
     """Whether an open finding is standing on this tree (same code as when raised, or left open here) and not from redesign_required."""
-    if review["body"]["outcome"] == "redesign_required":
-        return False
-    if is_same_spot(finding["file"], review["subject"], situation.subject, situation.file_blobs):
-        return True
-    return any(word == "open" for word, _ in said_here(uid, review, situation.receipts, situation.subject).values())
+    return review["body"]["outcome"] != "redesign_required" and (
+        is_same_spot(finding["file"], review["subject"], situation.subject, situation.file_blobs)
+        or any(word == "open" for word, _ in said_here(uid, review, situation.receipts, situation.subject).values()))
 
 
 def _dispute_targets(line: Lineage, situation: Situation, source: str, backend: str | None) -> list:
@@ -789,15 +797,12 @@ def prelaunch(situation: Situation, source: str, backend: str | None = None, mod
         raise SwarmError("active_review_in_flight", "%s reviews this very tree already" % ", ".join(sorted(active)))
     for hold in _limits(line, risk, is_dispute):
         raise SwarmError(hold.code, hold.text)
-    settled = [*line.second_votes("claude"), *line.settling_votes("openai"), *line.waived("second_family_missing")]
+    settled = [*line.second_votes("claude"), *line.looks(), *line.waived("second_family_missing")]
     has_second = situation.host_family not in (None, "claude") or (situation.codex_enabled and not line.is_codex_revoked) or backend == "codex"
     if risk == "high" and source == "cli" and not settled and not has_second:
         raise SwarmError("independent_reviewer_unavailable", "this change of high risk needs a second family of models, and the host "
                          "is off or of the same family; nothing was spent")
     return risk
-
-
-# What can be done next
 
 
 class _Plan:
@@ -838,17 +843,19 @@ class _Plan:
     # The findings
 
     def _disputers(self, uid: str, finding: dict, review: dict, said: dict) -> list:
-        """Who to ask whether a finding is one at all: just as many as that takes, and nobody when it cannot be settled so any more. It takes one
-        other beside the family that raised it when that one is heard, and else two."""
+        """Who to ask whether a finding is one at all: just as many as that takes, and nobody when it cannot be settled so any more. Claude settles
+        a `high` one alone. Else it takes one other beside the family that raised it when that one is heard, and else two."""
         own, votes = review["body"]["family"], {family: word for family, (word, is_dispute) in said.items() if is_dispute}
-        if not _can_dispute(uid, finding, review, self.now) or "open" in votes.values():
+        if not _can_dispute(uid, finding, review, self.now):
             return []
         free = {name: family for name, family in self.reviewers.items() if family not in votes and uid not in self.line.disputed(name)}
+        if "claude" in free and finding["severity"] == "high" and not self.line.is_refused():
+            return ["claude"]
         raiser = [name for name, family in free.items() if family == own][:1]
         others = [name for name, family in free.items() if family not in {own, *self.line.authors}]
-        agreed = len(set(votes) - {own, "other", *self.line.authors})  # no vote is "open" here, so each of them has taken it back
+        agreed = len(set(votes) - {own, "other", *self.line.authors})  # where no vote is "open", each of them has taken it back
         wanted = max(0, (1 if raiser or own in votes else 2) - agreed)
-        return raiser + others[:wanted] if wanted <= len(others) else []
+        return raiser + others[:wanted] if wanted <= len(others) and "open" not in votes.values() else []
 
     def _doubts(self, finding: dict, review: dict, said: dict) -> set:
         """Why a finding should be disputed now, and not patched for once more: it is about a file that the change leaves alone, or a patch
@@ -912,12 +919,6 @@ class _Plan:
         """Whether a delta run of a reviewer would give the vote that is missing, which costs less than one more blind run."""
         return "delta" if reviewer != "host" and self.line.awaits_delta(self.reviewers[reviewer]) else "blind"
 
-    def _is_waiting(self, reviewer: str) -> bool:
-        """Whether the delta run of a reviewer is good already and only waits for the other one. When just the second vote is missing, none comes."""
-        votes = self.line.settling_votes(self.reviewers[reviewer])
-        votes = votes if reviewer == "claude" else self.line._apart(votes, "claude")
-        return bool(votes) and {"review_missing", "second_family_missing"} <= set(self.codes)
-
     def _for_high(self) -> list:
         """Claude Code for the first vote, and for the second one a family that did not write the change, as long as there is such a one."""
         others = [name for name, family in self.reviewers.items() if family != "claude"]
@@ -929,15 +930,14 @@ class _Plan:
             return []
         apart = [name for name in others if self.reviewers[name] not in self.line.authors] or others
         first = ["claude"] if "review_missing" in self.codes and "claude" in self.reviewers else []
-        names = first + (apart[:1] if is_open else [])
-        return [name for name in names if not self._is_waiting(name)]
+        return first + (apart[:1] if is_open else [])
 
     def _for_routine(self) -> list:
-        """One that did not write the change, or two families when nobody else can look. First comes whoever can do it by a delta run, and of these
-        who has to settle a finding by one anyway."""
+        """One that did not write the change, or two families when nobody else can look. First comes whoever can do it by a delta run, which Claude can
+        also as an author, and of these who has to settle a finding by one anyway."""
         can = {name: family for name, family in self.reviewers.items() if name != "claude" or not self.line.is_refused()}
         apart = [name for name, family in can.items() if family not in self.line.authors]
-        cheap = sorted((name for name in apart if self._mode(name) == "delta"), key=lambda name: (name, "delta") not in self.asked)
+        cheap = sorted((name for name in can if self._mode(name) == "delta"), key=lambda name: (name, "delta") not in self.asked)
         seen = {vote["body"]["family"] for vote in self.line.first_votes("routine")}
         return (cheap or apart)[:1] or [name for name, family in can.items() if family not in seen][:2 - len(seen)]
 

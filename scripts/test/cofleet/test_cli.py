@@ -17,7 +17,7 @@ from test_align import FAKE_ALIGN_CLAUDE, SESSION
 
 from cofleet import backends, base, cli, config, doctor, gitio, policy, proc, review, view, work_ops
 from cofleet.backends import claude as claude_code, codex_app_server
-from cofleet.receipts import CLOSING_RULES, Store
+from cofleet.receipts import CLOSING_RULES, FINAL_RULES, Store
 
 TOKEN = "gh" + "p_" + "aZ3kP9qL2mX7vB5nR8tY1wC4dF6gH0jKsW2e"
 REVIEW = ("review", "--author", "human")
@@ -379,22 +379,22 @@ class Delta(RepoCase):
         self.ok(*REVIEW, code=10)
         self.fake_claude()
 
-    def host(self):
-        """The blind approval of the second family."""
+    def host(self, code=0, **said):
+        """The blind look of the second family, which approves when nothing else is said."""
         self.ok(*REVIEW, "--export-view")
         place = self.receipts().of("started")[-1]["body"]["view_path"]
         with open(os.path.join(place, "index.json"), encoding="utf-8") as handle:
             index = json.load(handle)
-        said = report(token=index["view_token"], files=[change["path"] for change in index["changed"]])
-        self.ok("review", "--import-host-report", self.put("report.json", json.dumps(said)), "--host-model", "Gemini Carbon (High)")
+        said = report(token=index["view_token"], files=[change["path"] for change in index["changed"]], **said)
+        self.ok("review", "--import-host-report", self.put("report.json", json.dumps(said)), "--host-model", "Gemini Carbon (High)", code=code)
 
     def test_the_whole_way_with_one_run_of_the_cli_for_each_round(self):
         self.finds()
         self.commit("fix", self.fix)
         self.ok(*REVIEW, "--delta")
         out = self.ok("verify", code=20).out
-        for hold in ("review_missing", "second_family_missing"):
-            self.assertIn("\nhold:   %s: " % hold, out, "a delta run alone approves nothing")
+        self.assertIn("\nhold:   second_family_missing: ", out, "a delta run is one vote of two")
+        self.assertNotIn("\nhold:   review_missing: ", out)
         self.host()
         ran = self.ok("verify")
         anchor, delta = (one for one in self.receipts().of("review") if one["body"]["source"] == "cli")
@@ -405,8 +405,21 @@ class Delta(RepoCase):
         asked = {run["id"]: run["body"]["input_sha256"] for run in self.receipts().of("started")}
         with open(os.path.join(PLUGIN, "skills", "cross-review", "prompts", "delta.md"), "rb") as handle:
             words = base.sha256(handle.read())
-        rules = {CLOSING_RULES: base.sha256(CLOSING_RULES.encode())}
+        rules = {name: base.sha256(name.encode()) for name in (CLOSING_RULES, FINAL_RULES)}
         self.assertEqual([asked[one["body"]["run_id"]] for one in (anchor, delta)], [{}, dict(rules, **{"prompt/delta.md": words})])
+
+    def test_the_look_of_the_host_stands_after_a_fix(self):
+        """The critic finds something too, and is not started again: one delta run of Claude Code settles that, and is the first vote."""
+        self.ok(*REVIEW)
+        self.host(code=10, verdict="changes_requested", findings=[finding(file="src/app.py")])
+        look = self.receipts().of("review")[-1]
+        self.commit("fix", self.fix)
+        [step] = self.ok("verify", "--json", code=20).result()["next_actions"]
+        self.assertEqual((step["action"], step["reviewer"], step["mode"]), ("run_delta", "claude", "delta"))
+        self.ok(*REVIEW, "--delta")
+        ran = self.ok("verify")
+        self.assertIn("\nnote:   second_vote: the one blind look %s, at another tree of this work\n" % look["id"], ran.out)
+        self.assertEqual(len(self.receipts().of("started")), 3)
 
     def test_a_fix_of_any_size(self):
         self.finds()
@@ -482,20 +495,32 @@ class Dispute(RepoCase):
         self.assertIn("`inputs/attach-1/rebuttal.md`", prompt)
         run = self.receipts().of("started")[-1]["body"]
         self.assertEqual((run["mode"], run["prior_uids"], run["input_sha256"]["prompt/dispute.md"]), ("delta", [self.uid], base.sha256(words.encode())))
-        self.assertEqual(set(run["input_sha256"]), {"prompt/dispute.md", CLOSING_RULES, "attach-1/rebuttal.md"})
-
-        codes, found = self.verified()
-        self.assertEqual(codes, ["open_blocking", "review_missing"], "who raised it does not take it back alone")
-        self.assertIn(("run_dispute_round", "host"), [(one["action"], one.get("reviewer")) for one in found["next_actions"]])
-        self.assertEqual(self.ok(*REVIEW, *self.ASK, code=64).error, "nothing_to_recheck", "nobody is asked twice on one tree")
-        self.assertIn("inputs/dispute.md", self.host(), "the critic is told by its snapshot what it is asked")
+        self.assertEqual(set(run["input_sha256"]), {"prompt/dispute.md", CLOSING_RULES, FINAL_RULES, "attach-1/rebuttal.md"})
 
         codes, found = self.verified(code=0)
-        self.assertEqual((codes, found["next_actions"]), ([], [{"action": "ready_to_ship"}]))
+        self.assertEqual((codes, found["next_actions"]), ([], [{"action": "ready_to_ship"}]), "Claude settles a high one alone")
         self.assertTrue([note for note in found["notes"] if note.startswith("disputed: ")], found["notes"])
         self.assertIn("\nnext:   ready_to_ship\n", self.ok("verify").out)
         [here] = self.ok("status", "--json").result()["worktrees"]
         self.assertEqual((here["holds"], here["blocking_trees"], here["next_actions"]), ([], 0, [{"action": "ready_to_ship"}]))
+
+    def find_critical(self):
+        """One more blind run on the same tree finds what Claude cannot take back alone. What the first one has found is settled first."""
+        self.ok(*REVIEW, *self.ASK)
+        self.fake_claude(verdict="changes_requested", findings=[finding("F2", "critical", file="src/app.py")])
+        self.ok(*REVIEW, code=10)
+        self.uid = self.receipts().of("review")[-1]["body"]["finding_index"][0]["uid"]
+        self.fake_claude(settled="withdrawn")
+
+    def test_a_critical_one_takes_one_more_family(self):
+        self.find_critical()
+        self.ok(*REVIEW, *self.ASK)
+        codes, found = self.verified()
+        self.assertEqual(codes, ["open_blocking"], "who raised it does not take it back alone")
+        self.assertIn(("run_dispute_round", "host"), [(one["action"], one.get("reviewer")) for one in found["next_actions"]])
+        self.assertEqual(self.ok(*REVIEW, *self.ASK, code=64).error, "nothing_to_recheck", "nobody is asked twice on one tree")
+        self.assertIn("inputs/dispute.md", self.host(), "the critic is told by its snapshot what it is asked")
+        self.assertEqual(self.verified(code=0)[0], [])
 
     def test_nothing_is_fixed_by_it(self):
         self.fake_claude(settled="fixed")
@@ -503,14 +528,20 @@ class Dispute(RepoCase):
         self.host("fixed", code=10)
         self.assertEqual(self.verified()[0], ["open_blocking", "review_missing"])
 
-    def test_who_still_sees_it_is_not_outvoted(self):
+    def test_who_still_sees_a_critical_one_is_not_outvoted(self):
+        self.find_critical()
         self.ok(*REVIEW, *self.ASK)
         self.host("open", code=10)
-        self.fake_claude()
-        self.ok(*REVIEW)
         codes, found = self.verified()
         self.assertEqual(codes, ["open_blocking"])
         self.assertIn("dispute_impasse", [one.get("reason") for one in found["next_actions"]])
+
+    def test_claude_has_the_last_word_on_a_high_one(self):
+        """Also when somebody else has looked before and still sees it."""
+        self.host("open", code=10)
+        self.assertIn("open_blocking", self.verified()[0])
+        self.ok(*REVIEW, *self.ASK)
+        self.assertEqual(self.verified(code=0)[0], [])
 
     def test_calls_that_are_wrong(self):
         for args in (("--dispute", "--attach", "../rebuttal.md"), ("--delta", "--dispute"), ("--dispute", "--prompt", "../rebuttal.md", "--attach", "../rebuttal.md")):

@@ -57,9 +57,10 @@ One JSON object of this form:
 "prior_dispositions":[{"uid":"","status":"fixed|open|withdrawn","rationale":""}],
 "checked_sound":[],"not_checked":[{"surface":"","material":false,"reason":""}]}
 
-- `severity` follows the impact, and not how sure you are: that is what `evidence` says. Lost or corrupted data, a hole in
-  authentication or authorization, a leaked secret, a way around isolation or to more privileges, and state that
-  concurrency corrupts are at least `high`, whether `traced` or `suspected`.
+- `severity` follows the impact, and not how sure you are: that is what `evidence` says. What nobody can take back is
+  `critical`, whether `traced` or `suspected`: lost or corrupted data (also by concurrency), a way around security,
+  authentication or authorization, more privileges than somebody may have, a leaked secret, and a breach of isolation.
+  Every other defect is at most `high`, and so is a trade-off of the design or a boundary that is only there for a transition.
 - `critical` and `high` always block the change. `medium` and `minor` are advisory and never block: a review with nothing
   heavier ends as `approved`, and what you found still goes into `findings`.
 - **First look at how a fix has grown:** when the change shows that it was mended before (round 2 or later), and that added

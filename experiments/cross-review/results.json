@@ -222,5 +222,12 @@
     "change": "owner",
     "why": "Atomically remove local shadow-CI gate and main-broken holds, CLI commands, and waivers from cross-review/SKILL.md, references/workflow.md, references/high-risk.md, references/backends.md, and prompts/delta.md (PR 2 of 2, design a-c34a83416f2bcf7b): slim workflow.md to repository rules (high_risk_paths, require_architect_for) and side-by-side reviews, explicitly state that verify exit 0 means reviews are complete rather than tests executed, note that legacy gates blocks and user gate config pass validation and do nothing, and keep --base on every call. Rules removed on purpose: cofleet.py gate, main-broken CLI holds, gates_missing and main_broken policy holds, and waive --gate.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/103"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "5b9c050340cb",
+    "change": "owner",
+    "why": "Adopt the one-look second-family policy, Claude final word on high findings with critical-redline severity rubric, and slimmed irreversibility-based risk triggers across cross-review/SKILL.md, references/high-risk.md, references/workflow.md, and prompts/{review,delta,dispute}.md (design a-2925fadec031ec3e): upgrade data loss/corruption, security/auth, leaked secrets, and isolation breaches to critical; let the second family read blind once while CLI Claude (stamped with policy/final-v1 alongside policy/closing-v2) closes or arbitrates high findings on subsequent trees; remove arbitrary size/doc high-risk triggers and React hooks/ false positives while adding schema/persistence/SQL triggers. Rules removed on purpose: requiring second-family delta re-runs on non-critical high-risk fixes and letting Codex block Claude on non-critical high disputes.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/104"
   }
 ]

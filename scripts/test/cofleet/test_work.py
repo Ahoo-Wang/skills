@@ -258,6 +258,56 @@ class WorkTests(sup.RepoCase):
         from cofleet import work_ops
         self.assertFalse(work_ops.Contract(("src/",), ("src/secret.py", "src/private/"), (), "0" * 64).allows("src/Private/new.py"))
 
+    def asked_to(self, *operations, allowed=("src/",)):
+        """The arguments of an implement run whose contract has operations of its own."""
+        contract = self.put("contract-ops.json", json.dumps({"allowed_paths": list(allowed), "requested_operations": list(operations)}))
+        return "implement", "--contract", contract, "--prompt", self.put("p.md", "Work.")
+
+    def test_an_operation_of_the_contract_that_cannot_be_done_stops_it_before_anything_is_spent(self):
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "x = 1\n"})
+        os.symlink("app.py", os.path.join(self.repo, "src", "link.py"))
+        gone, there = {"op": "delete", "path": "src/gone.py"}, {"op": "delete", "path": "src/app.py"}
+        for operations, code, error in (
+            ([gone], 64, "usage"), ([{"op": "delete", "path": "src"}], 20, "scope_violation"), ([{"op": "rename", "src": "src/gone.py", "dst": "src/b.py"}], 64, "usage"),
+            ([there, gone], 64, "usage"), ([there, there], 64, "usage"), ([{"op": "chmod", "path": "src/link.py", "mode": "0755"}], 64, "usage"),
+            ([there, {"op": "chmod", "path": "src/app.py", "mode": "0755"}], 64, "usage"), ([{"op": "delete", "path": "README.md"}], 20, "scope_violation"),
+            ([{"op": "delete", "path": "src/../README.md"}], 64, "unsupported_operation"),
+        ):
+            ran = self.swarm(*self.asked_to(*operations))
+            self.assertEqual((ran.code, ran.error, ran.done["receipt"]), (code, error, None), (operations, str(ran)))
+        self.assertEqual((self.calls(), self.receipts().of("implement")), ([], []), "neither Claude nor a receipt")
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/app.py")))
+
+    def test_an_operation_that_claude_lists_once_more_is_done_once(self):
+        self.trust()
+        self.commit("more", {"src/drop.py": "bye\n", "src/old.py": "x = 1\n", "src/also.py": "y = 1\n"})
+        drop, move = {"op": "delete", "path": "src/drop.py"}, {"op": "rename", "src": "src/old.py", "dst": "src/new.py"}
+        self.fake_work_claude(result_text="Done.\n```cofleet-ops\n%s\n```\n" % json.dumps([drop, {"op": "delete", "path": "src/also.py"}, move]))
+        ran = self.ok(*self.asked_to(drop, move), "--json")
+        self.assertEqual(ran.result()["applied_operations"], [
+            {"op": "delete", "paths": ["src/drop.py"]}, {"op": "rename", "paths": ["src/old.py", "src/new.py"]}, {"op": "delete", "paths": ["src/also.py"]}])
+        self.assertEqual(sorted(name for name in os.listdir(os.path.join(self.repo, "src"))), ["app.py", "new.py"])
+        [call] = self.calls()
+        self.assertIn("do not list them again", call["prompt"])
+        for operation in (drop, move):
+            self.assertIn(json.dumps(operation, sort_keys=True, separators=(",", ":")), call["prompt"], "it is told what is done without it")
+
+        self.fake_work_claude(writes={"src/app.py": "x = 2\n"})
+        self.ok(*self.asked_to())
+        self.assertNotIn("do not list them again", self.calls()[-1]["prompt"])
+
+    def test_the_mode_of_a_script_that_claude_writes(self):
+        """It is not there when the run begins, and that is no mistake of the contract. When it does not come it is one."""
+        self.trust()
+        script = {"op": "chmod", "path": "src/run.sh", "mode": "0755"}
+        self.fake_work_claude(writes={"src/app.py": "x = 1\n"})
+        ran = self.swarm(*self.asked_to(script))
+        self.assertEqual((ran.code, ran.error, len(self.calls())), (64, "usage", 1), str(ran))
+        self.fake_work_claude(writes={"src/run.sh": "#!/bin/sh\necho hi\n"})
+        self.assertEqual(self.ok(*self.asked_to(script), "--json").result()["applied_operations"], [{"op": "chmod", "paths": ["src/run.sh"]}])
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.repo, "src/run.sh")).st_mode), 0o755)
+
     def test_implement_timeout_preserves_scope_violated_and_partial_usage(self):
         self.trust()
         self.fake_work_claude(writes={"src/app.py": "ok\n", "README.md": "OUT OF SCOPE\n"}, sleep=5)

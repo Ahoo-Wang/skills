@@ -17,7 +17,7 @@ from cofleet import backends, base, config, gitio, leak, policy, proc, risk, sch
 from cofleet.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
 from cofleet.base import CLI_DIR, PLUGIN_DIR, SwarmError, parse_json, say, sha256
 from cofleet.receipts import (  # noqa: F401  (MODEL_NAMES is for whoever looks for it here)
-    CLI_SLACK_NS, CLOSING_RULES, DISPUTE_PROMPT, MODEL_NAMES, OTHER_NAMES, Store, family_of, is_unsound, named_families, with_earlier_states,
+    CLI_SLACK_NS, CLOSING_RULES, DISPUTE_PROMPT, FINAL_RULES, MODEL_NAMES, OTHER_NAMES, Store, family_of, is_unsound, named_families, with_earlier_states,
 )
 
 HOST_SECONDS = 30 * 60
@@ -255,9 +255,9 @@ def _snapshot(place: Place, order: Order, root: str, run_id: str, prior: list) -
 def _started(place: Place, order: Order, index: backends.ViewIndex, risk: str, source: str, destination: str, seconds: int) -> dict:
     deadline = base.now_ns() + seconds * 10**9 + (CLI_SLACK_NS if source == "cli" else 0)
     digests = {name: sha256(data) for name, data in order.inputs.items()}
-    if order.mode == "delta":  # the name of its prompt tells for good what it was asked, and so what its words are worth
-        asked = DISPUTE_PROMPT if order.is_dispute else policy.DELTA_PROMPT
-        digests.update({asked: sha256(_template(order.template)), CLOSING_RULES: sha256(CLOSING_RULES.encode("ascii"))})
+    if order.mode == "delta":  # the name of its prompt tells for good what it was asked, and the rules what its words are worth
+        rules = (CLOSING_RULES, FINAL_RULES) if (source, order.backend) == ("cli", "claude") else (CLOSING_RULES,)
+        digests.update({name: sha256(name.encode("ascii")) for name in rules}, **{"prompt/" + order.template: sha256(_template(order.template))})
     return {
         "source": source, "mode": order.mode, "backend": "host" if source == "host" else order.backend,
         "destination": destination, "authors": order.authors, "declared_risk": place.situation.declared or "routine",

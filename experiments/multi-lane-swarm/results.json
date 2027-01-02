@@ -138,5 +138,12 @@
     "change": "owner",
     "why": "Remove local gate runner and main-broken CLI commands from multi-lane-swarm/SKILL.md (PR 2 of 2, design a-c34a83416f2bcf7b) while keeping the manual MAIN-BROKEN board signal convention and pre-converge discipline intact. Rules removed on purpose: running cofleet.py gate / gate --merged, arming or clearing main-broken via CLI, and holding gate slots in worker briefs.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/103"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "9dca6ee01913",
+    "change": "owner",
+    "why": "Update multi-lane-swarm/SKILL.md (design a-2925fadec031ec3e) to reflect the one-look second-family review policy and Claude final arbitration on non-critical high disputes so parallel lanes do not stall on multi-round Codex re-runs. Rule removed on purpose: scheduling repeated Codex delta rounds on non-critical fixes.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/104"
   }
 ]

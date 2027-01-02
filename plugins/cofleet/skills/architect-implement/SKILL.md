@@ -16,8 +16,8 @@ through `implement` under a strict path contract. Every run writes an immutable 
 for shipping. Only [`--mode align`](#stage-a-settle-the-boundaries-with-opus) is a talk in the repository itself, and writes none.
 
 **Who does what.** Claude Opus 5.6 at `xhigh` designs and writes what is complex, on a blank slate and without a shell. Codex
-`gpt-6.3-astra` at `xhigh` reviews where `next_actions` names it: as the second family on `high` risk, or as the lone vote for
-Claude's code. The host (Gemini) routes by complexity: it edits by itself what is a deterministic change of up to 10 lines in one
+`gpt-6.3-astra` at `xhigh` reads a change blind once, where `next_actions` names it: as the second family on `high` risk, or for
+Claude's code. After that Claude settles what is not `critical`. The host (Gemini) routes by complexity: it edits by itself what is a deterministic change of up to 10 lines in one
 file, a document or a pure test, hands on everything else, and runs all that has to be run: the failing test before the fix,
 builds, tests, and the delivery.
 
@@ -134,7 +134,9 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode upfront --pro
      directory prefixes ending in `/` (`src/core/`). **Wildcards `*` and `?` (such as `src/**`) are refused with exit
      64 (`usage`).** Literal bracket filenames such as `[id].tsx` are valid.
    - `requested_operations` is strictly data-only: `delete`, `rename`, or `chmod` (`"0644"` or `"0755"`). Never shell
-     commands. All operations are validated atomically against the contract before any file mutates.
+     commands. They are checked before Claude begins: a file to delete or rename has to be there (else exit 64, and nothing
+     was spent), while one for `chmod` may be a script that Claude is still to write. Claude is told what is listed here, and an
+     operation that it lists once more is done once. All are validated atomically again before any file mutates.
    - `red_test` is optional: one command and its arguments, without a shell, that fails as long as the change is missing.
      `implement` runs it first from the root of the worktree, and stops with `usage` before anything is spent when it passes
      already. When Claude is done it is run once more, and the output says whether it `passes` now. That is a report and
@@ -187,7 +189,8 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py implement --contract contract.
 7. **Commit, test, and hand off.** Commit cleanly on your branch, then run the build and the tests of the repository on that
    commit yourself. The CLI runs none of them, and only the required checks of the CI say whether the merge passes. Continue with
    [cross-review](../cross-review/SKILL.md). What `implement` wrote counts there as written by `claude`, also when `--author`
-   does not say so: a `routine` change needs the blind approval of another family, such as `review --backend codex`.
+   does not say so: a `routine` change needs one blind look of another family, such as `review --backend codex`, and after a
+   fix a `--delta` run of Claude Code.
 
 ## Rework redesign (`--mode rework`)
 
@@ -236,8 +239,8 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode converge --pr
 3. **`unread_attachments` has to be `[]`.** What a named file claims is not settled: run again before a lane rests on it.
 4. **Opus may reject a `critical` or `high` claim of another family,** under three safeguards: show the user every such
    rejection with its counterproof from the source; the family that raised it may reopen it once, with new evidence from the
-   code; and you never overrule either side. A finding of a `review` is no such claim: it is never outvoted, only
-   [disputed](../cross-review/SKILL.md#when-a-finding-is-wrong).
+   code; and you never overrule either side. A finding of a `review` is no such claim: a `critical` one is never outvoted, and
+   every one is [disputed](../cross-review/SKILL.md#when-a-finding-is-wrong) on its own tree.
 5. Implement settled lanes with `--design <a-id>`. A lane marked as open gets `architect --mode upfront` first.
 
 ## When to ask the user

@@ -426,6 +426,8 @@ def _implement_prompt(contract: work_ops.Contract, prompt_raw: bytes, design_raw
         '  `{"op":"delete","path":"..."}`, `{"op":"rename","src":"...","dst":"..."}`, '
         '`{"op":"chmod","path":"...","mode":"0644"|"0755"}`.\n\n'
     ) % (allowed, forbidden)
+    if contract.requested_operations:
+        header += "These operations are done after you end, so do not list them again: `%s`\n\n" % canonical(contract.requested_operations).decode()
     if contract.red_test:
         header += "This command failed before the change, and has to pass after it. You need not run it: `%s`\n\n" % shlex.join(contract.red_test)
     design_part = ("# Linked architect design\n\n" + design_raw.decode("utf-8", "replace").rstrip("\n") + "\n\n") if design_raw else ""
@@ -586,10 +588,10 @@ def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, terms_dig
 
 
 def _apply_requested_ops(contract: work_ops.Contract, model_text: str, repo_root: str, can_apply: bool) -> tuple:
-    """Validate and (when run succeeded cleanly within scope) apply data-only requested_operations atomically."""
+    """Validate and (when run succeeded cleanly within scope) apply data-only requested_operations atomically, each of the contract's only once."""
     try:
         model_ops = work_ops.extract_model_operations(model_text) if can_apply else []
-        all_ops = [*contract.requested_operations, *model_ops]
+        all_ops = [*contract.requested_operations, *(op for op in model_ops if op not in contract.requested_operations)]
         if not all_ops:
             return [], [], []
         validated, op_violations = work_ops.validate_operations(all_ops, contract, repo_root)
@@ -800,9 +802,7 @@ def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, 
     limits = config.review_limits(settings["claude"], order.timeout, os.environ, floor=IMPLEMENT_TIMEOUT)
     contract, contract_raw = work_ops.load_contract(order.contract_path)
     prompt_raw = work_ops.read_text_input(order.prompt_path)
-    bad_ops = sorted({rel for op in contract.requested_operations
-                      for rel in ((op["src"], op["dst"]) if op["op"] == "rename" else (op["path"],))
-                      if not contract.allows(rel)})
+    _, bad_ops = work_ops.validate_operations(list(contract.requested_operations), contract, repo.root, is_before=True)
     if bad_ops:
         raise SwarmError("scope_violation", "contract requested_operations violate scope: %s" % ", ".join(bad_ops))
     ledger = _checked_ledger(store)

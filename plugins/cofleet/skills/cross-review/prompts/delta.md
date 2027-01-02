@@ -69,9 +69,10 @@ One JSON object with the keys `verdict`, `summary`, `reviewed_files`, `findings`
 - `findings` holds only what is new, each with `id`, `severity` (`critical`, `high`, `medium`, `minor`), `evidence`
   (`traced`, `suspected`), `file`, `line`, `title`, `counterexample` and `fix_guidance`. A finding of `prior.json` that is
   still open does not come here again.
-- `severity` follows the impact, and not how sure you are: that is what `evidence` says. Lost or corrupted data, a hole in
-  authentication or authorization, a leaked secret, a way around isolation or to more privileges, and state that
-  concurrency corrupts are at least `high`, whether `traced` or `suspected`.
+- `severity` follows the impact, and not how sure you are: that is what `evidence` says. What nobody can take back is
+  `critical`, whether `traced` or `suspected`: lost or corrupted data (also by concurrency), a way around security,
+  authentication or authorization, more privileges than somebody may have, a leaked secret, and a breach of isolation.
+  Every other defect is at most `high`, and so is a trade-off of the design or a boundary that is only there for a transition.
 - `critical` and `high` always block the change. `medium` and `minor` are advisory and never block.
 - `verdict` is `approved` only when no disposition is `open` and no new finding blocks. Else it is `changes_requested`, or
   `redesign_required` when mending single findings cannot save the approach, or when the fix has grown as said above.

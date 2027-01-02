@@ -1,5 +1,5 @@
 from __future__ import annotations
-# How much a change can break, by its paths and its size alone. Pure: nobody can talk it down, only a waiver of the user.
+# Whether a change can break what nobody can take back, by its paths alone. Pure: nobody can talk it down, only a waiver of the user.
 
 import re
 from typing import Iterable, NamedTuple
@@ -39,9 +39,9 @@ RULES = (
     )),
     ("infra", _any(r"\.(?:tf|tfvars)\Z", r"(?:\A|/)(?:k8s|helm)/.+")),
     ("plugin", _any(
-        r"(?:\A|/)\.[^/]+-plugin/.+", r"(?:\A|/)(?:hooks|\.husky|\.githooks|schemas)/.+", r"(?:\A|/)skills/(?:.+/)?prompts/.+",
-        r"(?:\A|/)(?:hooks\.json|\.mcp\.json|mcp_config\.json|skill\.md|\.cofleet\.json)\Z",
-        r"(?:\A|/)\.claude/settings[^/]*\.json\Z", r"(?:\A|/)(?:agents|rules)/[^/]+\.md\Z",
+        r"(?:\A|/)\.[^/]+-plugin/.+", r"(?:\A|/)(?:\.husky|\.githooks|schemas)/.+", r"(?:\A|/)\.claude/settings[^/]*\.json\Z",
+        r"(?:\A|/)hooks/(?!.*\.(?:tsx?|jsx)\Z).+",  # those of git and of an agent, and not the ones of React
+        r"(?:\A|/)(?:hooks\.json|\.mcp\.json|mcp_config\.json|\.cofleet\.json)\Z",
     )),
     ("security", _any(r"(?:\A|/)codeowners\Z", r"\.(?:rego|cedar)\Z")),
 )
@@ -54,9 +54,9 @@ TRANSLATION_DIRS = frozenset("locales locale i18n l10n lang langs translations".
 SURFACE = frozenset(
     "auth authn authz oauth oauth2 oidc saml sso jwt rbac acl permission permissions security secret secrets credential "
     "credentials password passwords crypto cipher migration migrations lock locks mutex lease semaphore "
-    "concurrency consensus replication protocol codec".split()
+    "concurrency consensus replication protocol codec schema schemas persistence statemachine".split()
 )
-SURFACE_EXT = frozenset(("proto", "avsc"))
+SURFACE_EXT = frozenset("proto avsc sql prisma graphql thrift".split())
 WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 DOCUMENTS = frozenset("md mdx markdown rst adoc txt png jpg jpeg gif svg webp".split())
 MEDIA = frozenset(
@@ -81,9 +81,7 @@ TEST_NAME = re.compile(
 )
 GROUPS = frozenset("packages apps services modules plugins libs crates cmd internal pkg".split())
 
-MAX_LINES = 400
-MAX_UNITS, MAX_UNIT_LINES = 3, 100
-MAX_ALLOWED = 20  # path rules of a contract, before it hardly says any more where a run will work
+MAX_ALLOWED = 20 # path rules of a contract, before it hardly says any more where a run will work
 
 
 def glob_regex(pattern: str) -> re.Pattern:
@@ -142,7 +140,7 @@ def broad_contract(allowed_paths: Iterable[str]) -> list:
 
 
 def is_ruled(path: str) -> bool:
-    """Whether a rule names this path, also that of a document or a test: a skill is Markdown, and an agent does what it says."""
+    """Whether a rule names this path, also that of a document or a test."""
     return any(rule.search(path.lower()) for _, rule in RULES)
 
 
@@ -169,9 +167,6 @@ def unit_of(path: str) -> str:
     return "/".join(parts[:2] if parts[0].lower() in GROUPS and len(parts) > 2 else parts[:1])
 
 
-_unit = unit_of
-
-
 def _path_reasons(path: str) -> Iterable[str]:
     lower = path.lower()
     *folders, base = lower.split("/")
@@ -185,19 +180,8 @@ def _path_reasons(path: str) -> Iterable[str]:
         yield "surface"
 
 
-def _size_reasons(changes: list) -> Iterable[str]:
-    production = [change for change in changes if is_production(change.path)]
-    lines = sum(change.added + change.deleted for change in production)
-    if lines > MAX_LINES:
-        yield "size: %d production lines in %d files" % (lines, len(production))
-    units = {_unit(change.path) for change in production}
-    if len(units) >= MAX_UNITS and lines > MAX_UNIT_LINES:
-        yield "cross_module: %d units" % len(units)
-
-
 def diff_risk_floor(changes: Iterable[Change], extra_globs: Iterable[str] = ()) -> tuple:
-    """(level, reasons): the least risk that a change has, whatever its author says."""
-    changes = list(changes)
+    """(level, reasons): the least risk that a change has, whatever its author says. How large it is plays no part: `verify` advises on that."""
     globs = [glob_regex(glob) for glob in extra_globs]
     reasons = []
     for change in changes:
@@ -209,7 +193,6 @@ def diff_risk_floor(changes: Iterable[Change], extra_globs: Iterable[str] = ()) 
         if any(glob.search(change.path) for glob in globs):
             found.append("repo_rule")
         reasons.extend("%s: %s" % (reason, change.path) for reason in found)
-    reasons.extend(_size_reasons(changes))
     return ("high" if reasons else "routine"), reasons
 
 
