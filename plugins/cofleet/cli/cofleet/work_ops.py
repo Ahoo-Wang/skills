@@ -568,12 +568,12 @@ def crashed_scope(record: dict, touched: list, now: Contract) -> list:
 
 
 def _check_work_run(name: str, run: dict) -> None:
-    state = run.get("pre_state")
     _refuse_unfit({
         "run_id": run.get("run_id") == name[:-len(".json")], "worktree_id": isinstance(run.get("worktree_id"), str),
         "session_id": isinstance(run.get("session_id"), (str, type(None))), "started_ns": type(run.get("started_ns", 0)) is int,
         "pgid": type(run.get("pgid", 1)) is int and 1 <= run.get("pgid", 1) <= 2**31 - 1,  # not there before the child is, but never empty
-        "pre_state": isinstance(state, dict) and all(isinstance(mark, list) for mark in state.values())})
+        "restricted": type(run.get("restricted", False)) is bool,  # an older record does not have it: nothing confined that run
+        "pre_state": isinstance(run.get("pre_state"), dict) and all(isinstance(mark, list) for mark in run["pre_state"].values())})
 
 
 def load_work_runs(store: receipts.Store, corrupt: list | None = None) -> list:

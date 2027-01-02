@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 import tempfile
 import unicodedata
 
@@ -14,15 +13,9 @@ from cofleet.backends import LaunchSpec, Probe, ReadResult, RunRequest, ViewInde
 from cofleet.base import SwarmError, parse_json
 
 TOOLS = ("Read", "Grep", "Glob")
-# What says where each of them looks: a place, and a pattern for the names below it.
-PLACES = {"Read": ("file_path", None), "Grep": ("path", "glob"), "Glob": ("path", "pattern")}
-# A pattern that may lead out of its place, also by one of its alternatives: {..,x}/*. One from the root or a home always counts.
-ESCAPING = re.compile(r"(?:\A|[{(,|])[/~]|(?:\A|[/{(,|])\.\.(?:[/}),|]|\Z)")
-SESSION = re.compile(r"\A[A-Za-z0-9_-]+\Z")
-SPILLED = re.compile(r"\A[A-Za-z0-9_-]+\.(?:txt|json)\Z")  # a result that was too long for the model, as Claude Code names its file
-# What the model gets in place of such a result. The path is in the second line, which has these very words and no others; behind the
-# empty one after it comes the result itself, where a file of the snapshot may say whatever it likes.
-PERSISTED = re.compile(r"\A<persisted-output>\r?\nOutput too large \([^)\r\n]+\)\. Full output saved to: ([^\r\n]+)")
+# What holds every run to the directory that it is started in, a review as well as `architect` and `implement`. Claude Code itself
+# refuses what leads out of there while the run goes on, and nothing looks for it afterwards, so no run may go without one of these.
+CONFINED = ("--restricted", "--safe-mode", "--strict-mcp-config", "--permission-prompts", "none")
 ALLOWED = frozenset(TOOLS + ("StructuredOutput",))
 AUTH_FACTS = ("loggedIn", "authMethod", "apiProvider", "subscriptionType")  # the rest names the account
 # How it signs in, over which gateway or cloud, and who pays for it. That is the user's own affair, and goes along as it is.
@@ -117,122 +110,24 @@ def _inside(path, root: str) -> str | None:
     return unicodedata.normalize("NFC", full[len(top) + 1:]) if (full + "/").startswith(top + "/") else None
 
 
-def _settings_dir() -> str:
-    """Where Claude Code keeps what is its own, by the environment that it is given. Without a slash at the end, behind which a link
-    would not show as one."""
-    return os.path.normpath(config.claude_dir(os.environ))
-
-
 def _names(path: str) -> set:
     """What a path is called, with one slash behind it, also for /: as it is given, and where its links lead. In one form for all that
     a Mac takes for the same name."""
     names = [path]
     try:
-        names += [os.path.realpath(path), os.path.realpath(os.path.normpath(path))]  # a tool may take a/link/.. for a
+        names += [os.path.realpath(path), os.path.realpath(os.path.normpath(path))]  # a program may take a/link/.. for a
     except ValueError:
         pass  # with a NUL in it, it is the name of nothing
     return {unicodedata.normalize("NFC", _plain(name)).casefold().rstrip("/") + "/" for name in names}
 
 
-def _projects_names() -> set:
-    """What projects/ of Claude Code is called, where the files of all sessions are."""
-    return _names(os.path.join(_settings_dir(), "projects"))
-
-
-def _in_settings_projects(place, root: str) -> bool:
-    """Whether a place is projects/ of Claude Code or lies in it. That is never a part of the snapshot or the worktree, also when the
-    settings lie there."""
-    if not isinstance(place, str) or not place:
-        return False
-    tops = _projects_names()
-    return any(name.startswith(top) for name in _names(os.path.join(root, _expanded(place))) for top in tops)
-
-
-def _holds_settings_projects(place, root: str) -> bool:
-    """Whether projects/ of Claude Code is a place or lies below it, so that a search there comes upon what any session was given.
-    Without a place that is `root`, where a search begins when it names none."""
-    target = root if not isinstance(place, str) or not place else os.path.join(root, _expanded(place))
-    tops = _projects_names()
-    return any(top.startswith(name) for name in _names(target) for top in tops)
-
-
 def check_settings_root(root: str) -> None:
-    """Stop before Claude Code runs in a directory that has its projects/ in it, or that lies in there itself: every search of the whole
-    would be a violation, or whatever it looks at, and that would show only after the run was paid for."""
-    if _holds_settings_projects(None, root) or _in_settings_projects(root, root):
+    """Stop before Claude Code runs in a directory that has its projects/ in it, or that lies in there itself. What every session was given
+    lies there, and would be a part of the directory that its tools are held to."""
+    projects = _names(os.path.join(config.claude_dir(os.environ), "projects"))
+    if any(top.startswith(name) or name.startswith(top) for name in _names(root) for top in projects):
         raise SwarmError("config_invalid", "projects/ of Claude Code (in CLAUDE_CONFIG_DIR, or else in HOME/.claude) and the working directory "
                          "lie one inside the other; move CLAUDE_CONFIG_DIR outside the repository, or the repository out of projects/")
-
-
-def _slug(root: str) -> str:
-    """The name below projects/ that Claude Code gives to the directory in which it runs."""
-    return re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(root))
-
-
-def _match_project_parts(parts: list, slug: str, session_id: str | None, any_session: bool, transcript: bool) -> bool:
-    if transcript:
-        return isinstance(session_id, str) and bool(SESSION.match(session_id)) and parts == [slug, session_id + ".jsonl"]
-    return (len(parts) == 4 and parts[::2] == [slug, "tool-results"] and bool(SPILLED.match(parts[3]))
-            and bool(SESSION.match(parts[1])) and (any_session or parts[1] == session_id))
-
-
-def _spill_chain(place: str, session_id: str | None, root: str, *, any_session: bool = False, transcript: bool = False) -> list | None:
-    """Every step down to a spilled tool result or persisted session transcript in `root`, or None."""
-    place, folder = _expanded(place), _settings_dir()
-    if not os.path.isabs(place) or ".." in place.split("/"):
-        return None
-    top, full = _plain(os.path.join(folder, "projects")), _plain(place)
-    parts = full[len(top) + 1:].split("/") if full.startswith(top + "/") else []
-    if not _match_project_parts(parts, _slug(root), session_id, any_session, transcript):
-        return None
-    chain = [folder, os.path.join(folder, "projects")]  # from the settings, and never from the path that the model gave
-    for part in parts:
-        chain.append(os.path.join(chain[-1], part))
-    return chain
-
-
-def _own_output(place: str, session_id: str | None, root: str, announced=frozenset(), *, any_session: bool = True, transcript: bool = False) -> bool:
-    """Whether a place is a file of this session (spilled result, or own persisted transcript) with no link on the way to it."""
-    chain = _spill_chain(place, session_id, root, any_session=any_session, transcript=transcript)
-    is_announced = not transcript and chain is not None and chain[-1] in announced
-    if not is_announced and _spill_chain(place, session_id, root, transcript=transcript) is None:
-        return False
-    for depth, step in enumerate(chain):
-        try:
-            mode = os.lstat(step).st_mode
-        except FileNotFoundError:
-            return is_announced and depth > 0
-        except OSError:
-            return False
-        if not (stat.S_ISREG(mode) if step == chain[-1] else stat.S_ISDIR(mode)):
-            return False
-        if depth and os.path.realpath(step) != os.path.join(os.path.realpath(chain[depth - 1]), os.path.basename(step)):
-            return False
-    return True
-
-
-def _leads_out(pattern: str, place: str, root: str) -> bool:
-    """Whether a pattern may bring back what lies outside of the snapshot, by its own words or by a link that it names."""
-    plain = pattern.replace("\\", "")
-    named = os.path.join(place, re.split(r"[*?\[{(]", plain, maxsplit=1)[0])  # before any wildcard
-    return bool(ESCAPING.search(plain)) or _in_settings_projects(named, root) or _holds_settings_projects(os.path.dirname(named), root)
-
-
-def _own_place(name: str, place: str, pattern: str, root: str, session_id: str | None, announced, any_session: bool) -> bool:
-    if name not in ("Read", "Grep") or (pattern and ESCAPING.search(pattern.replace("\\", ""))):
-        return False
-    return (_own_output(place, session_id, root, announced, any_session=any_session)
-            or (not any_session and _own_output(place, session_id, root, any_session=False, transcript=True)))
-
-
-def _stray(name: str, given: dict, root: str, session_id: str | None = None, announced=frozenset(), *, any_session: bool = True) -> str | None:
-    """What a tool was given that leads out of the snapshot, its place or its pattern, or None."""
-    place, pattern = (value if isinstance(value, str) else "" for value in map(given.get, PLACES.get(name, (None, None))))
-    if name in ("Grep", "Glob") and _holds_settings_projects(place, root):
-        return place or pattern or root
-    if place and (_in_settings_projects(place, root) or _inside(place, root) is None):
-        return None if _own_place(name, place, pattern, root, session_id, announced, any_session) else place
-    return pattern if pattern and _leads_out(pattern, place, root) else None
 
 
 def _text_of(content) -> str:
@@ -240,31 +135,6 @@ def _text_of(content) -> str:
         return content
     blocks = content if isinstance(content, list) else []
     return "\n".join(b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str))
-
-
-class _Spills:
-    """The files in which Claude Code says that it put results of this session. Without persistence they lie below an id that no event
-    names, and are gone when the process ends, so that what it said at the time is all that shows whose they were."""
-
-    def __init__(self):
-        self.paths: set = set()
-        self.calls: set = set()  # the ids of what the session itself has asked for
-
-    def asked(self, tool_use_id) -> None:
-        if isinstance(tool_use_id, str) and tool_use_id:
-            self.calls.add(tool_use_id)
-
-    def told(self, session_id: str | None, event: dict, block: dict, root: str, *, any_session: bool = True) -> None:
-        """Take note of a file, when the result of a call of this very session names it in its head. A file of the worktree can come back
-        in the same words: where sessions are kept, `any_session` has to be off, or it would open what another session was given."""
-        if not session_id or event.get("session_id") != session_id:  # to the letter: one with a blank around it is another one
-            return
-        if block.get("type") != "tool_result" or block.get("is_error") or block.get("tool_use_id") not in self.calls:
-            return
-        head = PERSISTED.match(_text_of(block.get("content")))
-        chain = _spill_chain(head.group(1), session_id, root, any_session=any_session) if head else None
-        if chain:
-            self.paths.add(chain[-1])
 
 
 def _is_count(value) -> bool:
@@ -325,9 +195,6 @@ class _Stream:
         self.models: set = set()
         self.tools: set = set()
         self.asked: dict = {}  # tool_use id: path below the snapshot
-        self.outside: dict = {}  # tool_use id: tool and path or pattern, when that leads out of the snapshot
-        self.escaped: list = []  # those of them that were not refused
-        self.spills = _Spills()
         self.read: set = set()  # the paths of which something came back, also of a file without a line
         self.ranges: dict = {}
         self.turns: dict = {}  # id of a message, or a number for one without: its tokens
@@ -363,13 +230,9 @@ class _Stream:
                 continue
             name = str(block.get("name"))
             self.tools.add(name)
-            self.spills.asked(block.get("id"))
             given = block["input"] if isinstance(block.get("input"), dict) else {}
-            stray = _stray(name, given, self.view.root, session_id=self.session_id, announced=self.spills.paths)
             path = _inside(given.get("file_path"), self.view.root)
-            if stray:
-                self.outside[block.get("id")] = "%s %s" % (name, stray)
-            elif name == "Read" and path and not _in_settings_projects(given["file_path"], self.view.root):
+            if name == "Read" and path:
                 self.asked[block.get("id")] = path
 
     def _count(self, message: dict) -> None:
@@ -393,10 +256,7 @@ class _Stream:
     def _user(self, event: dict, blocks: list) -> None:
         results = [block for block in blocks if block.get("type") == "tool_result"]
         for block in results:
-            self.spills.told(self.session_id, event, block, self.view.root)
-            path, outside =(asked.pop(block.get("tool_use_id"), None) for asked in (self.asked, self.outside))
-            if outside and not block.get("is_error"):
-                self.escaped.append(outside)
+            path = self.asked.pop(block.get("tool_use_id"), None)
             if path is None or block.get("is_error"):
                 continue
             self.read.add(path)
@@ -428,8 +288,7 @@ class _Stream:
         given = self.init.get("tools")
         tools = {str(tool) for tool in given} if isinstance(given, list) else {"unknown"}
         found = ["it had the tool %s" % tool for tool in sorted((tools | self.tools) - ALLOWED)]
-        found += ["it had MCP servers"] if self.init.get("mcp_servers") else []
-        return found + (["it looked outside of the snapshot: %s" % ", ".join(self.escaped[:5])] if self.escaped else [])
+        return found + (["it had MCP servers"] if self.init.get("mcp_servers") else [])
 
 
 def _failure(result: dict) -> tuple | None:
@@ -480,8 +339,7 @@ class ClaudeBackend:
         argv = [
             binary, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
             "--json-schema", json.dumps(form, separators=(",", ":")),
-            "--restricted", "--safe-mode", "--strict-mcp-config", "--tools", ",".join(TOOLS),
-            "--permission-mode", "dontAsk", "--permission-prompts", "none", *autocompact_argv(binary, env),
+            *CONFINED, "--tools", ",".join(TOOLS), "--permission-mode", "dontAsk", *autocompact_argv(binary, env),
         ]
         for flag, value in (("--model", request.model), ("--effort", request.effort)):
             argv += [flag, value] if value else []

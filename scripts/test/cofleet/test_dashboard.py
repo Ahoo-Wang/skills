@@ -276,6 +276,7 @@ class Decisions(Board):
         found = self.board()
         self.assertEqual(self.kinds(found), ["main_broken", "crashed_run"], "nothing goes out while the target is broken")
         self.assertEqual(found["decisions"][1]["lane_id"], self.lanes(found)["feat/x"]["lane_id"])
+        self.assertNotIn("--recover-crashed", found["decisions"][1]["text"])
         self.assertEqual(self.lanes(found)["feat/x"]["stage"], "crashed")
         self.assertEqual([one["waive"] for one in found["decisions"]], [None, None])
         self.ok("main-broken", "clear", "--reason", sup.REASON)

@@ -67,9 +67,8 @@ lines it has read. A review that did not read every changed file whole exits 70 
 same. A file without a line has to be opened too. That a file became executable, or came or went as one, shows only in its
 patch, so there the patch has to be read.
 
-A result that is too long Claude Code puts into a file of that session, below `tool-results/` in its own directory. The
-reviewer may open that exact file with `Read` or `Grep` (without an escaping `glob`). With `Glob`, on a directory, or in
-another session, it is a look outside of the snapshot.
+Claude Code itself holds these tools to the directory that it runs in (`--restricted`). A path that leads out of there it refuses
+on the spot, and the run goes on and counts all the same. The CLI does not look for such a path afterwards.
 
 ## Optional Codex backend (`--backend codex`, review-only)
 
@@ -112,7 +111,7 @@ daemon: each review spawns a fresh stdio JSON-RPC v2 session and tears down its 
 | 70 | `model_mismatch`, `model_unconfirmed` | the answer came from another model than the one that was asked for; look at `--model` and the settings |
 | 70 | `effort_mismatch` | the model does not have the effort that was asked for: name another one |
 | 70 | `refused_by_model` | the model did not want to look at it. Do not word it anew; see [When Claude refuses](./high-risk.md#when-claude-refuses) |
-| 70 | `isolation_violation` | it had a tool that it must not have, or got an answer to a path or a pattern that leads out of the snapshot. Report it, do not repeat it |
+| 70 | `isolation_violation` | it had or used a tool or an MCP server that it must not have, `implement` wrote outside of the worktree, the worktree changed during a turn of `architect --mode align`, or the answer of Codex held a secret. Report it, do not repeat it |
 | 78 | `auth_required` | Codex is not signed in: the user runs `codex login` |
 | 78 | `config_invalid` | the message names the file, and what is wrong in it |
 | 78 | `consent_revoked` | see [A no from before](#a-no-from-before) |

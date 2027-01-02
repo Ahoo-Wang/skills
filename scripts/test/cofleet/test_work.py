@@ -4,7 +4,6 @@ import io
 import json
 import os
 import shlex
-import shutil
 import signal
 import stat
 import subprocess
@@ -15,7 +14,7 @@ from unittest import mock
 import _support as sup
 
 FAKE_WORK_CLAUDE = """#!/usr/bin/env python3
-import json, os, re, shutil, subprocess, sys, time
+import json, os, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
@@ -51,15 +50,6 @@ emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "messa
     "content": [{"type": "text", "text": SCEN.get("text", "Design looks solid.")}],
 }})
 
-for place in SCEN.get("reads", []):
-    emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
-        "id": "msg_r_" + place, "role": "assistant", "model": MODEL, "usage": SPENT,
-        "content": [{"type": "tool_use", "id": "tu_" + place, "name": "Read", "input": {"file_path": place}}],
-    }})
-    emit({"type": "user", "session_id": sid, "message": {
-        "role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_" + place, "is_error": False, "content": "x"}],
-    }})
-
 for idx, (place, first, last) in enumerate(SCEN.get("pages", []), 1):
     tid = "tu_p_%d" % idx
     lines = "\\n".join("line %d" % n for n in range(first, last + 1)) + "\\n"
@@ -69,22 +59,6 @@ for idx, (place, first, last) in enumerate(SCEN.get("pages", []), 1):
     }})
     emit({"type": "user", "session_id": sid, "tool_use_result": {"file": {"filePath": place, "content": lines, "startLine": first, "numLines": last - first + 1}},
           "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": False, "content": lines}]}})
-
-spill = SCEN.get("spill")  # a result that is too long lies in a file, and is read back from there
-if spill:
-    own = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", re.sub("[^A-Za-z0-9]", "-", os.getcwd()), spill["folder"])
-    place = os.path.join(own, "tool-results", "toolu_big.txt")
-    os.makedirs(os.path.dirname(place), exist_ok=True)
-    open(place, "w").close()
-    said = "<persisted-output>\\nOutput too large (20.6KB). Full output saved to: %s\\n\\nPreview (first 2KB):\\nx" % place
-    for tid, name, given, text in (("tu_big", "Grep", {"pattern": "x"}, said if spill["announced"] else "x"), ("tu_back", "Read", {"file_path": place}, "x")):
-        emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
-            "id": "msg_" + tid, "role": "assistant", "model": MODEL, "usage": SPENT,
-            "content": [{"type": "tool_use", "id": tid, "name": name, "input": given}],
-        }})
-        emit({"type": "user", "session_id": sid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": text}]}})
-    if not spill["stays"]:
-        shutil.rmtree(own)
 
 for rel, content in SCEN.get("writes", {}).items():
     full = os.path.join(os.getcwd(), rel)
@@ -121,8 +95,6 @@ emit({"type": "result", "subtype": "success", "is_error": False, "session_id": s
       "result": SCEN.get("result_text", SCEN.get("text", "Done.")),
       "total_cost_usd": SCEN.get("cost_usd", 0.42), "num_turns": 2, "usage": IN_ALL})
 """
-LAID = "53e6c321-a576-45d1-b041-87500c8388d6"  # an id that no event names, below which a run without persistence has its results
-SAID = "<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nPreview (first 2KB):\nx"
 
 
 class WorkTests(sup.RepoCase):
@@ -210,7 +182,7 @@ class WorkTests(sup.RepoCase):
         call = self.calls()[-1]
         self.assertIn("acceptEdits", call["argv"])
         self.assertIn("--safe-mode", call["argv"])
-        self.assertIn("--setting-sources", call["argv"])
+        self.assertIn("--restricted", call["argv"])
         self.assertIn("Read,Grep,Glob,Edit,Write", call["argv"])
         self.assertNotIn("Bash", ",".join(call["argv"]))
         # Model must receive contract allowed_paths, forbidden_paths, and cofleet-ops syntax on stdin!
@@ -408,6 +380,19 @@ class WorkTests(sup.RepoCase):
         self.assertEqual(arch_sur.result()["outcome"], "ok")
         self.assertTrue(os.path.isfile(arch_sur.result()["output_path"]))
 
+    def test_a_write_through_a_link_counts_where_it_leads(self):
+        """The name that was given lies within the contract, and git says nothing of a file that it ignores."""
+        self.commit("ignore", {".gitignore": "local.secret\n"})
+        os.symlink(os.path.join("..", "local.secret"), os.path.join(self.repo, "src", "link.txt"))
+        self.commit("a link")
+        self.fake_work_claude(writes={"src/link.txt": "x\n"})
+        ran = self.ok(*self.implement("src/"), code=20)
+        self.assertEqual(ran.error, "scope_violation")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        body = self.receipts().of("implement")[-1]["body"]
+        self.assertEqual((body["reasons"], body["violating_paths"], body["changed_paths"]),
+                         (["scope_violation"], ["local.secret"], ["local.secret", "src/link.txt"]))
+
     def test_adversarial_symlink_chain_realpath_git_tainted_lineage_and_pre_op_scope(self):
         from cofleet import work_ops
         self.trust()
@@ -425,7 +410,7 @@ class WorkTests(sup.RepoCase):
         ], contract_obj, self.repo)
         self.assertTrue(os.path.isfile(outside_victim))
 
-        # M4-02: Symlink inside allowed_paths resolving outside root or case-insensitive .GIT -> isolation_violation!
+        # M4-02: Symlink inside allowed_paths resolving outside root -> isolation_violation!
         os.symlink(outside_victim, os.path.join(self.repo, "src/escape.txt"))
         self.fake_work_claude(writes={"src/escape.txt": "pwned\n"})
         contract = self.put("c-adv.json", json.dumps({"allowed_paths": ["src/"]}))
@@ -691,7 +676,7 @@ class WorkTests(sup.RepoCase):
             "schema_version": 1, "run_id": "i-deadbeef00000001", "worktree_id": wt_id,
             "worktree_path": os.path.realpath(self.repo), "contract_sha256": "0" * 64,
             "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
-            "pre_state": {}, "session_id": "sess-crashed-99", "started_ns": 123,
+            "pre_state": {}, "session_id": "sess-crashed-99", "started_ns": 123, "restricted": True,
         })
         self.put(os.path.join(self.repo, "src/app.py"), "half-written crash\n")
         self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
@@ -711,26 +696,25 @@ class WorkTests(sup.RepoCase):
             "schema_version": 1, "run_id": "i-deadbeef00000002", "worktree_id": wt_id,
             "worktree_path": os.path.realpath(self.repo), "contract_sha256": "0" * 64,
             "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
-            "pre_state": {}, "session_id": "sess-crashed-100", "started_ns": 124,
+            "pre_state": {}, "session_id": "sess-crashed-100", "started_ns": 124, "restricted": True,
         })
         rec_clean = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
         self.assertEqual(rec_clean.result()["outcome"], "ok")
         self.assertEqual(work_ops.load_work_runs(store), [])
 
-    def crash(self, run_id, started=1, pre_state=None, events=None, allowed=("src/",), digest="0" * 64, named=True, **more):
+    def crash(self, run_id, started=1, pre_state=None, events=None, allowed=("src/",), digest="0" * 64, **more):
         """What an implement run leaves that was killed: its start record, whose path is given, and what it had said until then.
-        With `allowed` None the record is an older one, which holds no more of its contract than the digest. Unless it is `named`, no
-        event says which session it was. `more` is in the record too."""
+        With `allowed` None the record is an older one, which holds no more of its contract than the digest. `more` is in the record too."""
         from cofleet import receipts, work, work_ops
         store, session = receipts.Store(sup.REPO_ID), "sess-" + run_id
         contract = {} if allowed is None else {"contract": {"allowed_paths": list(allowed), "forbidden_paths": []}}
         record = work_ops.save_work_run(store, run_id, dict({
             "schema_version": 1, "run_id": run_id, "worktree_id": work._worktree_id(self.repo), "worktree_path": os.path.realpath(self.repo),
             "contract_sha256": digest, "pre_state": {path: list(mark) for path, mark in (pre_state or {}).items()},
-            "session_id": session, "started_ns": started,
+            "session_id": session, "started_ns": started, "restricted": True,
         }, **contract, **more))
         if events is not None:
-            init = dict({"session_id": session} if named else {}, type="system", subtype="init", tools=list(work.IMPLEMENT_TOOLS), mcp_servers=[])
+            init = {"type": "system", "subtype": "init", "session_id": session, "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []}
             self.put(store.log_path(run_id), "".join(json.dumps(event) + "\n" for event in (init, *events)), 0o600)
         return record
 
@@ -743,7 +727,6 @@ class WorkTests(sup.RepoCase):
         self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
         ignored, readme = (os.path.join(self.repo, name) for name in ("local.secret", "README.md"))
         implement = ("implement", "--contract", self.put("c.json", json.dumps({"allowed_paths": ["src/"]})), "--prompt", self.put("p.md", "Work."))
-        came_back = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}
 
         def check(number, error, said, events):
             record = self.crash("i-%016x" % number, events=events)
@@ -770,7 +753,6 @@ class WorkTests(sup.RepoCase):
         for number, said, events in (
             (4, "disallowed tool Bash", [self.used("Bash", command="true")]),
             (5, "write escaped workspace", [self.used("Write", file_path=os.path.join(self.tmp, "outside.txt"))]),
-            (6, "read escaped workspace", [self.used("Read", file_path="/etc/hosts"), came_back]),
         ):
             check(number, "isolation_violation", said, events)
         self.assertEqual((self.calls(), self.receipts().of("implement")), ([], []), "nothing was spent")
@@ -922,7 +904,7 @@ class WorkTests(sup.RepoCase):
         self.assertEqual((body["outcome"], body["reasons"], body["cleanup"]), ("invalid", ["cleanup_unconfirmed"], "unconfirmed"))
         self.assertEqual((body["applied_operations"], self.git("status", "--porcelain")), ([], ""), "neither its operations nor those of the contract")
         [run] = work_ops.load_work_runs(store)
-        self.assertEqual((run["run_id"], run["cleanup"], run["session_id"]), (receipt["id"], "unconfirmed", "sess-impl-001"))
+        self.assertEqual((run["run_id"], run["cleanup"], run["session_id"], run["restricted"]), (receipt["id"], "unconfirmed", "sess-impl-001", True))
         self.assertNotIn("--continue-run", said)
 
         # Its group is gone and the worktree is clean, and still nobody knows whether it is over.
@@ -1015,6 +997,7 @@ class WorkTests(sup.RepoCase):
         for field, values in (
             ("run_id", ("i-1111111111111111", None)), ("worktree_id", (None, 1)), ("pre_state", (None, [], {"a": "x"}, {"a": None})),
             ("pgid", ("12", None, True, 1.5, 0, -1, 2**31)), ("started_ns", ("1", None)), ("session_id", (1, ["x"])),
+            ("restricted", (None, 1, 0, "true")),
         ):
             for value in values:
                 self.put(path, json.dumps(dict(own, **{field: value})))
@@ -1039,8 +1022,9 @@ class WorkTests(sup.RepoCase):
             check("one that may not be read")
             os.unlink(path)
 
-        # Before there is a child the record has no pgid, and one that another run has just deleted is no secret of anybody.
-        self.put(path, json.dumps({key: value for key, value in own.items() if key != "pgid"}))
+        # Before there is a child the record has no pgid, an older one does not say whether its run was restricted, and one that another run
+        # has just deleted is no secret of anybody.
+        self.put(path, json.dumps({key: value for key, value in own.items() if key not in ("pgid", "restricted")}))
         corrupt, listdir = [], os.listdir
         self.assertEqual([one["run_id"] for one in work_ops.load_work_runs(store, corrupt)], ["i-1111111111111111", "i-2222222222222222"])
         with mock.patch.object(os, "listdir", lambda folder: [*listdir(folder), "i-3333333333333333.json"]):
@@ -1255,7 +1239,7 @@ class WorkTests(sup.RepoCase):
 
     def test_the_session_of_a_run_is_the_one_that_its_events_name(self):
         """Until one does, it is the session that was asked for. The one that is on record is the one that can be resumed."""
-        from cofleet import gitio, receipts, work, work_ops
+        from cofleet import work
         self.trust()
         implement, run_id = self.implement("src/"), None
         for session, expected in (("sess-a", "sess-a"), ("", "sess-a"), ("sess-b", "sess-b")):
@@ -1270,18 +1254,6 @@ class WorkTests(sup.RepoCase):
         log.feed(b'{"session_id": "  "}\n{"session_id": " sess-1 "}\n{"session_id": "sess-2"}\n')
         log.close()
         self.assertEqual(heard, [" sess-1 "], "to the letter, as for the events")
-
-        # A run that crashed before any event had named its session has read back what was laid aside for that session.
-        from cofleet.backends import claude
-        repo, store, name = gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID), "i-1111111111111111"
-        project = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", claude._slug(repo.root))
-        place = self.put(os.path.join(project, "sess-" + name, "tool-results", "toolu_abc123.txt"), "x\n")
-        came_back = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}
-        self.crash(name, events=[self.used("Read", file_path=place), came_back], named=False)
-        [orphan] = work_ops.load_work_runs(store)
-        contract = work_ops.Contract(("src/",), (), (), "0" * 64)
-        self.assertEqual(work._state_before(repo, store, orphan, contract), {})
-        self.assertRaisesCode("isolation_violation", work._state_before, repo, store, dict(orphan, session_id="sess-2"), contract)
 
     def test_a_run_that_ran_out_of_time_says_how_to_go_on(self):
         from cofleet import gitio, work
@@ -1809,27 +1781,6 @@ class WorkTests(sup.RepoCase):
         self.fake_work_claude(writes={"core/a.py": "x = 1\n"})
         self.ok(*implement)
 
-    def test_a_spilled_result_of_the_own_session_may_be_read_back_in_both_kinds_of_work(self):
-        self.trust()
-        contract = self.put("c-spill.json", json.dumps({"allowed_paths": ["src/"]}))
-        prompt = self.put("p-spill.md", "Work.")
-        place = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-x", "sess-impl-001", "tool-results", "toolu_abc123.txt")
-        own, unnamed, wrong = "sess-impl-001", LAID, "isolation_violation"
-        commands = (("architect", "--prompt", prompt, "--base", "main"), ("implement", "--contract", contract, "--prompt", prompt))
-        for scenario, errors in (  # of architect, which keeps no session, and of implement, which keeps its own below the id that it names
-            ({"spill": {"folder": own, "announced": False, "stays": True}}, (None, None)),
-            ({"spill": {"folder": own, "announced": True, "stays": False}}, (None, None)),
-            ({"spill": {"folder": unnamed, "announced": True, "stays": True}}, (None, wrong)),
-            ({"spill": {"folder": unnamed, "announced": True, "stays": False}}, (None, wrong)),
-            ({"spill": {"folder": own, "announced": False, "stays": False}}, (wrong, wrong)),
-            ({"spill": {"folder": unnamed, "announced": False, "stays": True}}, (wrong, wrong)),
-            ({"reads": [self.put(place, "x\n")]}, (wrong, wrong)),  # of another project, whose session has the same name
-        ):
-            self.fake_work_claude(**scenario)
-            for command, error in zip(commands, errors):
-                ran = self.swarm(*command)
-                self.assertEqual((ran.code, ran.error), (70 if error else 0, error), (command[0], scenario, str(ran)))
-
     def test_settings_that_lie_where_claude_would_run_stop_it_before_it_begins(self):
         from cofleet import config, gitio, proc, receipts, work, work_ops
         self.trust()
@@ -1898,215 +1849,6 @@ class WorkTests(sup.RepoCase):
         self.assertEqual((self.receipts().of("architect"), self.receipts().of("implement")), ([], []))
         self.ok(*implement, CLAUDE_CONFIG_DIR=None)
         self.ok(*architect, CLAUDE_CONFIG_DIR=None, HOME=inside)
-
-
-class SpilledTests(sup.TempCase):
-    """What Claude Code laid aside for a session that works: its own files may be opened with Read or Grep, and nothing else."""
-
-    ephemeral = False  # as for implement; architect runs without persistence
-
-    def setUp(self):
-        super().setUp()
-        self.root = os.path.join(self.tmp, "root")
-        os.mkdir(self.root)
-        self.folder = os.environ["CLAUDE_CONFIG_DIR"]
-        from cofleet.backends import claude
-        self.project = os.path.join(self.folder, "projects", claude._slug(self.root))
-        self.own = os.path.join(self.project, "sess-1", "tool-results")
-        self.place = self.put(os.path.join(self.own, "toolu_abc123.txt"), "x\n")
-
-    def isolation(self, place, name="Read", key="file_path", session="sess-1", later="sess-1", said=None, by=("Grep", {"pattern": "x", "path": "src"}),
-                  resumed=None):
-        """What is wrong with a run that has used one tool. `session` is in the init event, `later` in those after it, and `said` is
-        what a call before that one gave back, which was made `by` this. `resumed` is the session that it was to go on with."""
-        found = self.problems(place, name, key, session, later, said, by, resumed)
-        self.assertLessEqual({code for code, _ in found}, {"isolation_violation"})
-        return [text for _, text in found]
-
-    def problems(self, place, name, key, session, later, said, by, resumed):
-        from cofleet import work
-        seen = work._WorkStream(self.root, frozenset(work.IMPLEMENT_TOOLS), ephemeral_spills=self.ephemeral, resumed=resumed)
-        events = [(session, {"type": "system", "subtype": "init", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []})]
-        for use, tool, given, text in (("t0", *by, said or "x"), ("t1", name, {key: place}, "x")):
-            events += [(later, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": use, "name": tool, "input": given}]}}),
-                       (later, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use, "content": text}]}})]
-        for sid, event in events:
-            seen.add(json.dumps(dict(event, **({"session_id": sid} if sid else {}))).encode())
-        seen.finalize_pending_writes()
-        return work._isolation_problems(seen, True)
-
-    def assertEscapes(self, place, kind="read", **options):
-        found = self.isolation(place, **options)
-        self.assertEqual(found, ["%s escaped workspace: %s %s" % (kind, options.get("name", "Read"), place)], options)
-
-    def test_its_own_may_be_read(self):
-        for name in ("toolu_abc123.txt", "b07y2j12.txt", "out_1.json"):
-            self.assertEqual(self.isolation(self.put(os.path.join(self.own, name), "x\n")), [], name)
-        self.assertEqual(self.isolation("~/.claude/projects/%s/sess-1/tool-results/toolu_abc123.txt" % os.path.basename(self.project)), [])
-        self.assertEqual(self.isolation(self.place, later=None), [], "only the init event names the session")
-
-    def test_one_that_was_announced_may_lie_elsewhere_and_be_gone(self):
-        """Without persistence it is below an id that no event names, and goes with the process. The events are read only after that."""
-        self.ephemeral, folder = True, os.path.join(self.project, LAID)
-        place = self.put(os.path.join(folder, "tool-results", "toolu_big.txt"), "x\n")
-        said = SAID % place
-        for is_there in (True, False):
-            if not is_there:
-                shutil.rmtree(folder)
-            self.assertEqual(self.isolation(place, said=said), [], is_there)
-            self.assertEscapes(place)
-            for text in ("x\n" + said, said.replace(".txt\n", ".json\n"), said.replace(".txt\n", ".json\n") + "\n" + said,
-                         said.replace("Output too large (20.6KB).", "Preview:"), said.replace("(20.6KB).", "(20.6KB). Full output saved to: /x")):
-                self.assertEscapes(place, said=text)
-            for later in ("sess-2", " sess-1 ", "sess-1\n", None):
-                self.assertEscapes(place, said=said, later=later)
-            self.assertEqual(self.isolation(place, name="Grep", key="path", said=said), [], is_there)
-            for name, key, where in (("Grep", "path", folder), ("Glob", "path", place), ("Glob", "path", folder), ("Glob", "pattern", folder + "/**")):
-                self.assertEscapes(where, name=name, key=key, said=said)
-            for name in ("Edit", "Write"):
-                self.assertEscapes(place, kind="write", name=name, said=said)
-        os.symlink(self.tmp, folder)
-        self.assertEscapes(place, said=said)
-
-    def test_a_session_that_is_kept_opens_nothing_of_another_one(self):
-        """A file of the worktree can say the very words of an announcement, and what the other session was given is still there."""
-        other = self.put(os.path.join(self.project, "sess-2", "tool-results", "toolu_big.txt"), "x\n")
-        gone = os.path.join(self.own, "toolu_gone.txt")
-        for by in (("Grep", {"pattern": "saved to"}), ("Read", {"file_path": "notes.md"})):
-            self.ephemeral = False
-            for place in (other, os.path.join(self.project, LAID, "tool-results", "toolu_big.txt")):
-                self.assertEscapes(place, said=SAID % place, by=by)
-            for place in (self.place, gone):
-                self.assertEqual(self.isolation(place, said=SAID % place, by=by), [], place)
-            self.assertEqual(self.isolation(self.place, by=by), [])
-            self.assertEscapes(gone, by=by)
-            self.ephemeral = True
-            self.assertEqual(self.isolation(other, said=SAID % other, by=by), [], "without persistence nothing else shows whose it is")
-
-    def test_an_id_counts_with_the_blanks_around_it(self):
-        place = os.path.join(self.project, LAID, "tool-results", "toolu_big.txt")
-        for padded in (" sess-1 ", " sess-1", "sess-1\n", "\tsess-1"):
-            self.ephemeral = True
-            self.assertEscapes(place, said=SAID % place, session=padded)
-            self.assertEqual(self.isolation(place, said=SAID % place, session=padded, later=padded), [], "the same to the letter")
-            for self.ephemeral in (True, False):
-                self.assertEscapes(self.place, session=padded)
-
-    def test_settings_that_lie_in_the_worktree(self):
-        """They make nothing of what sessions were given a part of it."""
-        from cofleet import work
-        folder, slug = os.path.join(self.root, "cfg"), os.path.basename(self.project)
-        projects = os.path.join(folder, "projects")
-        own, other, foreign, laid = (os.path.join(projects, *parts, "tool-results", "toolu_abc123.txt") for parts in (
-            (slug, "sess-1"), (slug, "sess-2"), ("-other-project", "sess-1"), (slug, LAID)))
-        for place in (own, other, foreign):
-            self.put(place, "x\n")
-        os.symlink(projects, os.path.join(self.root, "link"))
-        gone = own.replace("abc123", "gone")
-        with sup.environment(CLAUDE_CONFIG_DIR=folder):
-            for self.ephemeral in (False, True):
-                self.assertEqual(self.isolation(own), [])
-                self.assertEqual(self.isolation(gone, said=SAID % gone), [])
-                for place in (other, foreign, gone, laid, projects, os.path.relpath(foreign, self.root), foreign.replace("/cfg/", "/CFG/"),
-                              os.path.join(self.root, "link", "-other-project")):
-                    self.assertEscapes(place)
-                self.assertEscapes(foreign, said=SAID % foreign)
-                self.assertEqual(self.isolation(own, name="Grep", key="path"), [])
-                self.assertEscapes(foreign, name="Grep", key="path")
-                for file in (own, foreign):
-                    below = os.path.dirname(file)
-                    for name, key, place in (("Grep", "path", below), ("Glob", "path", below), ("Glob", "path", projects),
-                                             ("Glob", "pattern", os.path.relpath(below, self.root) + "/*"), ("Grep", "glob", "cfg/projects/**")):
-                        self.assertEscapes(place, name=name, key=key)
-            self.assertEqual(self.isolation(laid, said=SAID % laid), [], "as architect has it")
-            self.ephemeral = False
-            self.assertEscapes(laid, said=SAID % laid)
-            for name in ("Edit", "Write"):
-                for place in (own, foreign, os.path.join(projects, "new.txt"), "cfg/projects/new.txt", "CFG/Projects/new.txt", "link/new.txt"):
-                    self.assertEscapes(place, kind="write", name=name)
-                    self.assertEqual(work._check_write_target(place, self.root), (False, ()), place)
-                for place in ("src/a.py", "cfg/projects2/new.txt", "projects/new.txt"):
-                    self.assertEqual(self.isolation(place, name=name), [], place)
-
-    def test_a_search_that_has_the_settings_below_it(self):
-        """It would bring back what other sessions were given, whatever its pattern says."""
-        for folder in (os.path.join(self.root, "cfg"), os.path.join(self.root, "src", "..", "cfg") + "/"):
-            for self.ephemeral in (False, True):
-                with sup.environment(CLAUDE_CONFIG_DIR=folder):
-                    for name, given, shown in (
-                        ("Grep", {"path": "cfg", "pattern": "."}, "cfg"), ("Grep", {"pattern": "."}, self.root),
-                        ("Glob", {"pattern": "{cfg/projects,src}/**"}, "{cfg/projects,src}/**"), ("Glob", {"pattern": "cfg/p*/**"}, "cfg/p*/**"),
-                    ):
-                        self.assertEqual(self.isolation("src/a.py", by=(name, given)), ["read escaped workspace: %s %s" % (name, shown)], (folder, given))
-                    self.assertEqual(self.isolation("src/a.py", by=("Grep", {"path": "src", "pattern": "."})), [], folder)
-
-    def test_what_belongs_to_nobody_or_to_another_session(self):
-        self.assertEscapes(self.place, session=None, later=None)
-        self.assertEscapes(self.place, session="sess-2", later="sess-2")
-        own_log = self.put(os.path.join(self.project, "sess-1.jsonl"), "x\n")
-        self.assertEqual(self.isolation(own_log, name="Read", key="file_path"), [])
-        self.assertEqual(self.isolation(own_log, name="Grep", key="path"), [])
-        self.assertEscapes(own_log, name="Glob", key="path")
-        for name in ("Edit", "Write"):
-            self.assertEscapes(own_log, kind="write", name=name)
-        self.ephemeral = True
-        self.assertEscapes(own_log, name="Read", key="file_path")
-        self.assertEscapes(own_log, name="Grep", key="path")
-        self.ephemeral = False
-        for parts in (("sess-2", "tool-results", "toolu_abc123.txt"), ("sess-2.jsonl",), ("sess-1", "toolu_abc123.txt"),
-                      ("sess-1", "tool-results", "more", "toolu_abc123.txt"), ("sess-1", "tool-results", "sess-1.jsonl")):
-            self.assertEscapes(self.put(os.path.join(self.project, *parts), "x\n"))
-        self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1", "tool-results", "toolu_abc123.txt"), "x\n"))
-        self.assertEscapes(self.put(os.path.join(self.folder, "projects", "-root", "sess-1.jsonl"), "x\n"))
-
-    def test_a_later_event_does_not_make_it_another_session(self):
-        """The first event says whose files these are. One that names another session opens nothing of that one."""
-        other = self.put(os.path.join(self.project, "sess-2", "tool-results", "toolu_abc123.txt"), "x\n")
-        self.assertEscapes(other, later="sess-2")
-        self.assertEqual(self.isolation(self.place, later="sess-2"), [])
-
-    def test_the_session_that_was_asked_for_counts_until_an_event_names_one(self):
-        """A run that goes on with a session may read back what that one was given, before any event says which session it is."""
-        for session in (None, "", "  "):
-            self.assertEscapes(self.place, session=session, later=None)
-            self.assertEqual(self.isolation(self.place, session=session, later=None, resumed="sess-1"), [], session)
-        self.assertEscapes(self.place, session=None, later=None, resumed="sess-2")
-        # Claude may go on below another id. From then on that one counts, and the one that was asked for opens nothing any more.
-        self.assertEscapes(self.place, session="sess-2", later="sess-2", resumed="sess-1")
-        self.assertEqual(self.isolation(self.place, resumed="sess-2"), [])
-        self.assertEscapes(self.place, session="sess-1 ", later="sess-1", resumed="sess-1")
-
-    def test_ways_around_it(self):
-        self.put(os.path.join(self.folder, "settings.json"), "{}")
-        os.mkdir(os.path.join(self.own, "toolu_folder.txt"))
-        os.symlink(os.path.join(self.folder, "settings.json"), os.path.join(self.own, "toolu_evil.txt"))
-        for name in ("toolu_evil.txt", "toolu_folder.txt", "toolu_gone.txt", "../../settings.json", "../tool-results/toolu_abc123.txt"):
-            self.assertEscapes(os.path.join(self.own, name))
-        for step in (self.own, self.folder):
-            away = os.path.join(self.tmp, "away")
-            os.rename(step, away)
-            os.symlink(away, step)
-            for folder in (self.folder, self.folder + "/"):
-                with sup.environment(CLAUDE_CONFIG_DIR=folder):
-                    self.assertTrue(os.path.isfile(self.place), "the link leads to it")
-                    self.assertEscapes(self.place)
-            os.unlink(step)
-            os.rename(away, step)
-        self.assertEqual(self.isolation(self.place), [])
-
-    def test_no_other_tool_may_reach_it(self):
-        self.assertEqual(self.isolation(self.place, name="Grep", key="path"), [], "Grep on own spilled file is allowed")
-        laid = self.put(os.path.join(self.project, "sess-laid", "tool-results", "toolu_big.txt"), "x\n")
-        self.ephemeral = True
-        self.assertEqual(self.isolation(laid, name="Grep", key="path",
-                                        said="<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nx" % laid),
-                         [], "architect may Grep its own announced ephemeral spill")
-        self.assertEscapes(laid, name="Grep", key="path")
-        self.ephemeral = False
-        for name, key, place in (("Grep", "path", self.own), ("Glob", "path", self.place), ("Glob", "path", self.own), ("Glob", "pattern", self.own + "/*")):
-            self.assertEscapes(place, name=name, key=key)
-        for name in ("Edit", "Write"):
-            self.assertEscapes(self.place, kind="write", name=name)
 
 
 class PlaceOfRun(sup.RepoCase):
@@ -2662,6 +2404,234 @@ class PlaceOfRun(sup.RepoCase):
             "contract_sha256", "worktree_id", "scope_violated", "violating_paths", "violating_fingerprints",
             "changed_paths", "applied_operations", "cost_usd", "usage", "duration_ms", "cleanup", "log_path",
         })
+
+
+class NativeConfinementTests(sup.RepoCase):
+    fake_work_claude = WorkTests.fake_work_claude
+
+    def test_both_work_modes_and_continuation_carry_native_confinement_flags(self):
+        from cofleet.backends import claude
+        self.trust()
+        expected = ("--restricted", "--safe-mode", "--strict-mcp-config", "--permission-prompts", "none")
+        self.assertEqual(getattr(claude, "CONFINED", None), expected)
+        prompt = self.put("p-conf.md", "Work.\n")
+        contract = self.put("c-conf.json", json.dumps({"allowed_paths": ["src/"]}))
+        self.fake_work_claude(text="## Design\n\nOk.\n")
+        self.ok("architect", "--prompt", prompt, "--base", "main")
+        arch_argv = self.calls()[-1]["argv"]
+        for flag in expected:
+            self.assertIn(flag, arch_argv)
+
+        self.fake_work_claude(writes={"src/app.py": "x = 2\n"}, sleep=60)
+        timed = self.swarm("implement", "--contract", contract, "--prompt", prompt, COFLEET_TEST_TIMEOUT="3")
+        self.assertEqual(timed.code, 124, str(timed))
+        first_id = self.receipts().of("implement")[-1]["id"]
+        impl_argv = self.calls()[-1]["argv"]
+        for flag in expected:
+            self.assertIn(flag, impl_argv)
+        self.assertIn("acceptEdits", impl_argv)
+        self.assertNotIn("--setting-sources", impl_argv)
+
+        self.fake_work_claude(writes={"src/app.py": "x = 3\n"})
+        self.ok("implement", "--contract", contract, "--prompt", prompt, "--continue-run", first_id)
+        resumed_argv = self.calls()[-1]["argv"]
+        for flag in expected:
+            self.assertIn(flag, resumed_argv)
+        self.assertIn("--resume", resumed_argv)
+        self.assertNotIn("--setting-sources", resumed_argv)
+
+    def test_leading_slash_globs_in_work_stream_are_allowed_under_native_confinement(self):
+        from cofleet import work
+        seen = work._WorkStream(self.repo, frozenset(work.IMPLEMENT_TOOLS))
+        for ev in (
+            {"type": "system", "subtype": "init", "session_id": "sess-1", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []},
+            {"type": "assistant", "session_id": "sess-1", "parent_tool_use_id": None, "message": {
+                "id": "m1", "role": "assistant", "model": "claude-opus-5-6",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Grep", "input": {"pattern": "x", "path": "src", "glob": "/*.kt"}},
+                    {"type": "tool_use", "id": "t2", "name": "Glob", "input": {"pattern": "/src/**"}},
+                ],
+            }},
+            {"type": "user", "session_id": "sess-1", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "src/a.kt:1:x"},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "src/a.kt"},
+            ]}},
+        ):
+            seen.add((json.dumps(ev) + "\n").encode("utf-8"))
+        self.assertEqual(seen.isolation(), [])
+
+    def test_git_write_is_scope_violation_without_applying_ops_and_bad_realpath_writes_receipt(self):
+        self.trust()
+        self.commit("add drop", {"src/drop.py": "keep\n"})
+        ops_block = "Done.\n```cofleet-ops\n" + json.dumps([{"op": "delete", "path": "src/drop.py"}]) + "\n```\n"
+        contract = self.put("c-git.json", json.dumps({"allowed_paths": ["src/"]}))
+        prompt = self.put("p-git.md", "Try.\n")
+        self.fake_work_claude(writes={".git/probe": "no\n"}, result_text=ops_block)
+        ran = self.swarm("implement", "--contract", contract, "--prompt", prompt, "--json")
+        self.assertEqual(ran.code, 20, str(ran))
+        rec = self.receipts().of("implement")[-1]["body"]
+        self.assertEqual((rec["outcome"], rec["scope_violated"], rec["violating_paths"]), ("scope_violation", True, [".git/probe"]))
+        self.assertTrue(os.path.exists(os.path.join(self.repo, "src/drop.py")))
+        os.remove(os.path.join(self.repo, ".git/probe"))
+
+        self.fake_work_claude(writes={"src/\x00bad.py": "x\n"}, failed_writes=["src/\x00bad.py"])
+        before = len(self.receipts().of("implement"))
+        with mock.patch("os.path.realpath", side_effect=lambda p: (_ for _ in ()).throw(ValueError("embedded null byte")) if "\x00" in str(p) else os.path.abspath(p)):
+            # Even if the model attempted an unconfirmed or answered NUL write, _read_work_stream must not crash before store.append.
+            from cofleet import work
+            seen = work._WorkStream(self.repo, frozenset(work.IMPLEMENT_TOOLS))
+            for ev in (
+                {"type": "system", "subtype": "init", "session_id": "s1", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []},
+                {"type": "assistant", "session_id": "s1", "parent_tool_use_id": None, "message": {
+                    "id": "m1", "role": "assistant", "model": "claude-opus-5-6",
+                    "content": [{"type": "tool_use", "id": "tw", "name": "Write", "input": {"file_path": "src/\x00bad.py", "content": "x"}}],
+                }},
+                {"type": "user", "session_id": "s1", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tw", "is_error": False, "content": "ok"},
+                ]}},
+            ):
+                seen.add((json.dumps(ev) + "\n").encode("utf-8"))
+            self.assertTrue(any("write escaped workspace" in msg for msg in seen.isolation()))
+        self.assertEqual(len(self.receipts().of("implement")), before)
+
+        # And without any mock: whatever this Python makes of such a name, the run that was paid for has its receipt.
+        for count, name in enumerate(("src/\x00bad.py", "src/\ud800bad.py"), 1):
+            self.fake_work_claude(writes={name: "x\n"}, failed_writes=[name])
+            self.ok("implement", "--contract", contract, "--prompt", prompt)
+            self.assertEqual(len(self.receipts().of("implement")), before + count, ascii(name))
+
+    def test_where_a_write_goes(self):
+        """What lies in the worktree is for the contract to judge, and no contract allows .git, by whatever name or link one comes there."""
+        from cofleet import work, work_ops
+        contract = work_ops.Contract(("src/", ".git/", ".GIT/"), (), (), "0" * 64)
+        os.symlink(self.tmp, os.path.join(self.repo, "away"))
+        os.symlink(os.path.join("..", ".git"), os.path.join(self.repo, "src", "near"))
+        for target, names, is_allowed in (
+            ("src/a.py", ("src/a.py", "src/a.py"), True), (os.path.join(self.repo, "src/../b.py"), ("b.py", "b.py"), False), (".", (), True),
+            (".git/config", (".git/config", ".git/config"), False), (".GIT/config", (".GIT/config", ".GIT/config"), False),
+            ("src/near/config", ("src/near/config", ".git/config"), False),
+        ):
+            self.assertEqual(work._check_write_target(target, self.repo), (True, names), target)
+            self.assertEqual(all(contract.allows(name) for name in names), is_allowed, target)
+        for target in ("../a.py", "/etc/hosts", "~/a.py", "away/a.py", "src/\ud800.py", "", None, 7):
+            self.assertEqual(work._check_write_target(target, self.repo), (False, ()), ascii(target))
+
+    def test_what_a_session_may_use_is_checked_also_when_it_came_to_no_result(self):
+        from cofleet import work
+        init = {"type": "system", "subtype": "init", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []}
+        bash = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}}
+        for events, said in (
+            ([init], []), ([dict(init, tools=[*work.IMPLEMENT_TOOLS, "Bash"])], ["disallowed tool Bash"]), ([init, bash], ["disallowed tool Bash"]),
+            ([dict(init, tools=None)], ["disallowed tool unknown"]), ([dict(init, mcp_servers=[{"name": "x"}])], ["MCP servers were enabled"]),
+            ([bash], ["the session did not report its tools"]),
+        ):
+            seen = work._WorkStream(self.repo, frozenset(work.IMPLEMENT_TOOLS))
+            for event in events:
+                seen.add(json.dumps(event).encode())
+            for has_result in (True, False):
+                self.assertEqual(work._isolation_problems(seen, has_result), [("isolation_violation", text) for text in said], (events, has_result))
+        silent = work._WorkStream(self.repo, frozenset(work.IMPLEMENT_TOOLS))
+        self.assertEqual(work._isolation_problems(silent, True), [("isolation_violation", "the session did not report its tools")])
+        self.assertEqual(work._isolation_problems(silent, False), [], "it ended before it could say anything, and did nothing")
+
+    def test_legacy_unconfined_crashed_work_run_blocks_recovery(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        prompt = self.put("p-leg.md", "Work.\n")
+        contract = self.put("c-leg.json", json.dumps({"allowed_paths": ["src/"]}))
+        store = receipts.Store(sup.REPO_ID)
+
+        legacy_id = "i-legacy0000000001"
+        rec_path = work_ops.save_work_run(store, legacy_id, {
+            "schema_version": 1, "run_id": legacy_id, "worktree_id": work._worktree_id(self.repo),
+            "worktree_path": os.path.realpath(self.repo), "contract_sha256": work_ops.load_contract(contract)[0].digest,
+            "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
+            "pre_state": {}, "session_id": "sess-legacy-up", "started_ns": 999, "cleanup": "confirmed",
+        })
+        outside = self.put("outside-secret.txt", "secret\n")
+        self.put(store.log_path(legacy_id), "".join(json.dumps(ev) + "\n" for ev in (
+            {"type": "system", "subtype": "init", "session_id": "sess-legacy-up", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []},
+            {"type": "assistant", "session_id": "sess-legacy-up", "parent_tool_use_id": None, "message": {
+                "id": "m1", "role": "assistant", "model": "claude-opus-5-6",
+                "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": outside}}],
+            }},
+            {"type": "user", "session_id": "sess-legacy-up", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": False, "content": "secret"},
+            ]}},
+        )), 0o600)
+
+        self.fake_work_claude(writes={"src/app.py": "x = 2\n"})
+
+        for extra in ((), ("--recover-crashed",)):
+            refused = self.swarm("implement", "--contract", contract, "--prompt", prompt, *extra)
+            self.assertEqual((refused.code, refused.error), (70, "isolation_violation"), (extra, str(refused)))
+            self.assertTrue(os.path.isfile(rec_path), extra)
+        self.assertEqual(self.calls(), [], "no Claude session was launched")
+
+        os.unlink(rec_path)
+        self.ok("implement", "--contract", contract, "--prompt", prompt)
+
+    def test_legacy_recovery_checks_live_group_and_unconfirmed_cleanup_before_deletion_advice(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        prompt = self.put("p-leg-live.md", "Work.\n")
+        contract = self.put("c-leg-live.json", json.dumps({"allowed_paths": ["src/"]}))
+        store = receipts.Store(sup.REPO_ID)
+
+        self.fake_work_claude(writes={"src/app.py": "x = 2\n"})
+
+        live = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(lambda: (live.kill(), live.wait()))
+        legacy_id = "i-legacylive000001"
+        base_rec = {
+            "schema_version": 1, "run_id": legacy_id, "worktree_id": work._worktree_id(self.repo),
+            "worktree_path": os.path.realpath(self.repo), "contract_sha256": work_ops.load_contract(contract)[0].digest,
+            "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
+            "pre_state": {}, "session_id": "sess-leg-live", "started_ns": 1000, "pgid": live.pid,
+        }
+        rec_path = work_ops.save_work_run(store, legacy_id, base_rec)
+
+        for extra in ((), ("--recover-crashed",)):
+            locked = self.swarm("implement", "--contract", contract, "--prompt", prompt, *extra)
+            self.assertEqual((locked.code, locked.error), (69, "state_locked"), (extra, str(locked)))
+            self.assertIn("child process group %d is still running" % live.pid, locked.err)
+            self.assertTrue(os.path.isfile(rec_path), extra)
+
+        live.kill()
+        live.wait()
+        work_ops.save_work_run(store, legacy_id, dict(base_rec, cleanup="unconfirmed"))
+        for extra in ((), ("--recover-crashed",)):
+            refused = self.swarm("implement", "--contract", contract, "--prompt", prompt, *extra)
+            self.assertEqual((refused.code, refused.error), (70, "isolation_violation"), (extra, str(refused)))
+            self.assertIn("may still be running, so end that first", refused.err, (extra, refused.err))
+            self.assertTrue(os.path.isfile(rec_path), extra)
+
+    def test_a_session_goes_on_only_below_the_confinement_it_began_with(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        contract, prompt = self.put("c-old.json", json.dumps({"allowed_paths": ["src/"]})), self.put("p-old.md", "Work.\n")
+        implement, store = ("implement", "--contract", contract, "--prompt", prompt), receipts.Store(sup.REPO_ID)
+        plain, old, lost = work_ops.load_contract(contract)[0].digest, "i-" + "a" * 16, "i-" + "b" * 16
+        self.fake_work_claude(session_id="sess-new")
+        self.ok(*implement)
+        [own] = self.receipts().of("implement")
+        store.append("implement", None, dict(own["body"], contract_sha256=plain, session_id="sess-old"), receipt_id=old)
+        record = work_ops.save_work_run(store, lost, {
+            "schema_version": 1, "run_id": lost, "worktree_id": work._worktree_id(self.repo), "worktree_path": os.path.realpath(self.repo),
+            "contract_sha256": plain, "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
+            "pre_state": {}, "session_id": "sess-old", "started_ns": 1})
+        refused = self.swarm(*implement)
+        self.assertEqual((refused.code, refused.error), (70, "isolation_violation"), str(refused))
+        self.assertIn(record, refused.err)
+        os.unlink(record)
+        other = os.path.join(self.tmp, "wt-old")
+        self.git("worktree", "add", "-q", "-b", "feat/old", other, "main")
+        for more in ((), ("-C", other)):
+            ran = self.swarm(*implement, "--continue-run", old, *more)
+            self.assertNotIn("sess-old", [word for call in self.calls() for word in call["argv"]])
+            self.assertEqual((ran.code, ran.error), (64, "usage"), str(ran))
+        self.assertNotEqual(own["body"]["contract_sha256"], plain, "an older CLI goes on with none of ours")
+        self.ok(*implement, "--continue-run", own["id"])
 
 
 if __name__ == "__main__":

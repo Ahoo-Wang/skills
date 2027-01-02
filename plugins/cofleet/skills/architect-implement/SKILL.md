@@ -151,11 +151,16 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py implement --contract contract.
 ```
 
    - `--design <a-id>` links the approved `architect` receipt (satisfying `require_architect_for` when configured).
-   - Runs Claude Code with `--permission-mode acceptEdits` and `--tools Read,Grep,Glob,Edit,Write` (no Bash), 3600s
-     default timeout, and a 15m idle watchdog. It signs in as the user's own Claude Code does and needs no settings. The
-     secret scan covers the prompt and the contract, so a gitignored `.env` in the worktree does not stop it. The CLI
-     automatically prepends contract bounds and the fenced
+   - Runs Claude Code with `--restricted`, `--safe-mode`, `--permission-mode acceptEdits` and
+     `--tools Read,Grep,Glob,Edit,Write` (no Bash), 3600s default timeout, and a 15m idle watchdog. It signs in as the
+     user's own Claude Code does and needs no settings. The secret scan covers the prompt and the contract, so a gitignored
+     `.env` in the worktree does not stop it. The CLI automatically prepends contract bounds and the fenced
      ```` ```cofleet-ops ```` JSON format so the model can request deletions, renames, or mode changes safely.
+   - **What it cannot edit:** Claude Code refuses its file tools (`Edit`, `Write`) every path outside of the worktree, and
+     every edit below `.git/` and `.claude/`, also when the contract allows the path. Make such an edit yourself, directly in
+     the worktree, and leave it out of `task.md`. That refusal does not cover `cofleet-ops` (`delete`, `rename`, `chmod`): the
+     CLI carries them out itself, never below `.git/`, but below `.claude/` when the contract opens it. So when only you may
+     change `.claude/`, keep it out of `allowed_paths`, or name it in `forbidden_paths` when it lies in an allowed directory.
    - **One writer per worktree:** acquires an exclusive worktree lock and fails fast with exit 69 (`state_locked`) if
      another `implement` runs in the same worktree. Keep the worktree frozen until `implement` exits.
    - **Post-run scope verification:** always runs, even on timeout or interruption. Any out-of-scope edit records
@@ -172,7 +177,13 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py implement --contract contract.
      when child cleanup is confirmed. If a prior process did not end cleanly (crashed or left `cleanup_unconfirmed`), the
      next run refuses until you inspect or clean the worktree and pass `--recover-crashed` explicitly. An unreadable or
      corrupt `work-runs/` record fails closed with exit 20 (`corrupt_receipt`) across all worktrees until inspected and
-     removed.
+     removed. A record without `"restricted": true` is of an older version, and nothing confined what its run read: once its
+     process group has stopped (until then exit 69, `state_locked`), that is exit 70 (`isolation_violation`), also with
+     `--recover-crashed`. Confirm that no process started by that run is still alive before inspecting the worktree, deleting
+     the record, and beginning anew.
+   - **Runs of an older version are not continued:** `--continue-run` takes only a run with the same contract and the same
+     confinement flags. For the receipt of an older, unconfined run it is exit 64 (`usage`) in every worktree, also once the
+     record is deleted. Begin anew without `--continue-run`; the edits of that run are still in its worktree.
 7. **Commit, run the gates, and hand off.** Commit cleanly on your branch, because a gate counts only for what is
    committed. Then run `cofleet.py gate`: it runs every declared gate that is still missing, and takes the merge by itself
    once the target has moved. Continue with [cross-review](../cross-review/SKILL.md). What `implement` wrote counts there as

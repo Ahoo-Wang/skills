@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 from cofleet import backends, base, config, gitio, policy, proc, receipts, risk, runs, view, work_ops
 from cofleet.backends import claude as claude_backend
-from cofleet.base import SwarmError, parse_json, private_dir, say, sha256
+from cofleet.base import SwarmError, canonical, parse_json, private_dir, say, sha256
 
 ARCHITECT_TOOLS = ("Read", "Grep", "Glob")
 IMPLEMENT_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
@@ -78,33 +78,27 @@ class _WorkLog(proc.Log):
             say("cofleet: %s still running (%d KB of events)" % (self.label, self.size // 1024))
 
 
-def _has_git_component(rel: str) -> bool:
-    return any(part.casefold() == ".git" for part in rel.split("/") if part)
-
-
 def _check_write_target(target, root: str) -> tuple:
-    """Verify both lexical path and realpath stay inside root and never touch .git or Claude's projects/ (case-insensitive)."""
-    lex = claude_backend._inside(target, root)
-    if lex is None or _has_git_component(lex) or claude_backend._in_settings_projects(target, root):
+    """(whether a written path stays inside root, its names there: as it was given, and where its links lead). What of it a contract
+    allows, and that it is never .git, is for the contract to say."""
+    given = claude_backend._inside(target, root)
+    if given is None:
         return False, ()
-    real_root = os.path.realpath(root)
-    raw_abs = os.path.expanduser(target) if isinstance(target, str) and target.split("/")[0] == "~" else target
-    real_target = os.path.realpath(raw_abs if os.path.isabs(raw_abs) else os.path.join(root, raw_abs))
-    real_rel = claude_backend._inside(real_target, real_root)
-    if real_rel is None or _has_git_component(real_rel):
+    try:
+        os.fsencode(target)  # not every Python raises for a lone surrogate in realpath, but all do when git is asked about the path
+        real = claude_backend._inside(os.path.realpath(os.path.join(root, claude_backend._expanded(target))), os.path.realpath(root))
+    except ValueError:  # with a NUL or a lone surrogate in it, it is the name of nothing
         return False, ()
-    return True, tuple(p for p in (lex, real_rel) if p)
+    return (False, ()) if real is None else (True, tuple(rel for rel in (given, real) if rel))
 
 
 class _WorkStream:
     """Parse Claude stream-json events for architect/implement with strict tool isolation and partial-usage fallback.
-    `ephemeral_spills` is for --no-session-persistence alone: only then does an announced spill lie below an id that is not the session's.
     `resumed` is the session that was asked for. It counts until an event names one, which replaces it: only that one can be resumed."""
 
-    def __init__(self, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False, resumed: str | None = None):
+    def __init__(self, root: str, allowed_tools: frozenset, resumed: str | None = None):
         self.root = root
         self.allowed_tools = allowed_tools
-        self.ephemeral_spills = ephemeral_spills
         self.init: dict | None = None
         self.results: list = []
         self.models: set = set()
@@ -112,9 +106,6 @@ class _WorkStream:
         self.session_id, self._is_named = resumed, False
         self.turns: dict = {}
         self.texts: list = []
-        self.outside: dict = {}
-        self.escaped: list = []
-        self.spills = claude_backend._Spills()
         self.pending_writes: dict = {}
         self.written_outside: list = []
         self.written_paths: set = set()
@@ -170,33 +161,22 @@ class _WorkStream:
     def _tool_use(self, block: dict) -> None:
         name = str(block.get("name"))
         self.tools.add(name)
-        self.spills.asked(block.get("id"))
+        if name not in ("Edit", "Write"):
+            return
         given = block["input"] if isinstance(block.get("input"), dict) else {}
-        if name in ("Edit", "Write"):
-            target = given.get("file_path")
-            ok, rels = _check_write_target(target, self.root)
-            tid = block.get("id")
-            payload = rels if ok else "%s %s" % (name, target)
-            if tid is not None:
-                self.pending_writes[tid] = (ok, payload)
-            else:
-                self._record_write(ok, payload)
+        target, tid = given.get("file_path"), block.get("id")
+        ok, rels = _check_write_target(target, self.root)
+        payload = rels if ok else "%s %s" % (name, target)
+        if tid is not None:
+            self.pending_writes[tid] = (ok, payload)
         else:
-            stray = claude_backend._stray(name, given, self.root, session_id=self.session_id, announced=self.spills.paths,
-                                          any_session=self.ephemeral_spills)
-            if stray:
-                self.outside[block.get("id")] = "%s %s" % (name, stray)
+            self._record_write(ok, payload)
 
     def _user(self, event: dict) -> None:
         blocks = event["message"].get("content")
         for block in blocks if isinstance(blocks, list) else ():
             if isinstance(block, dict) and block.get("type") == "tool_result":
-                self.spills.told(self.session_id, event, block, self.root, any_session=self.ephemeral_spills)
-                tid = block.get("tool_use_id")
-                outside = self.outside.pop(tid, None)
-                if outside and not block.get("is_error"):
-                    self.escaped.append(outside)
-                pending = self.pending_writes.pop(tid, None)
+                pending = self.pending_writes.pop(block.get("tool_use_id"), None)
                 if pending is not None and not block.get("is_error"):
                     self._record_write(*pending)
 
@@ -229,8 +209,6 @@ class _WorkStream:
         tools = {str(t) for t in given} if isinstance(given, list) else {"unknown"}
         found = ["disallowed tool %s" % t for t in sorted((tools | self.tools) - self.allowed_tools)]
         found += ["MCP servers were enabled"] if self.init.get("mcp_servers") else []
-        if self.escaped:
-            found.append("read escaped workspace: %s" % ", ".join(self.escaped[:5]))
         if self.written_outside:
             found.append("write escaped workspace: %s" % ", ".join(self.written_outside[:5]))
         return found
@@ -273,7 +251,7 @@ def _check_model_effort(seen: _WorkStream, model: str | None, effort: str | None
 
 
 def _isolation_problems(seen: _WorkStream, has_result: bool) -> list:
-    if not has_result and not (seen.init is not None or seen.escaped or seen.written_outside or (seen.tools - seen.allowed_tools)):
+    if not has_result and not (seen.init is not None or seen.written_outside or (seen.tools - seen.allowed_tools)):
         return []
     return [("isolation_violation", msg) for msg in seen.isolation()]
 
@@ -318,13 +296,12 @@ def _outcome_of(problems: list) -> str:
 
 
 def _build_claude_argv(binary: str, tools: tuple, wanted: _Wanted, *, resume_session: str | None = None, read_only: bool = False) -> list:
-    argv = [binary, "-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", ",".join(tools)]
+    argv = [binary, "-p", "--output-format", "stream-json", "--verbose", *claude_backend.CONFINED, "--tools", ",".join(tools),
+            "--permission-mode", "dontAsk" if read_only else "acceptEdits"]
     if read_only:
-        argv += ["--no-session-persistence", "--restricted", "--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none"]
-    else:
-        argv += ["--safe-mode", "--setting-sources", "", "--permission-mode", "acceptEdits"]
-        if resume_session:
-            argv += ["--resume", resume_session]
+        argv.append("--no-session-persistence")
+    elif resume_session:
+        argv += ["--resume", resume_session]
     argv += claude_backend.autocompact_argv(binary)
     for flag, val in (("--model", wanted.model), ("--effort", wanted.effort)):
         if val:
@@ -535,7 +512,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
             work_ops.save_arch_link(store, run_id, worktree_id=_worktree_id(repo.root), created_ns=base.now_ns(), **place)
             log = _WorkLog(store.log_path(run_id), "architect")
             done = proc.stream(argv, index.root, env, log, limits[0], data=prompt_text.encode("utf-8"), idle_sec=limits[1])
-        seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS), ephemeral_spills=True)
+        seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS))
         problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(seen, done, limits, "architect", wanted)
         problems = _prioritize_problems(problems)
         output_text = seen.output_text()
@@ -578,7 +555,13 @@ def _continuation_lineage(impls: list, start_id: str) -> list:
     return [by_id[i] for i in seen_ids]
 
 
-def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, contract_digest: str) -> tuple:
+def _terms_sha256(contract: work_ops.Contract) -> str:
+    """By what a run may go on with the session of another: the same contract below the same confinement. So it goes on with none of an
+    older CLI, and that one with none of ours."""
+    return sha256(canonical([contract.digest, *claude_backend.CONFINED]))
+
+
+def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, terms_digest: str) -> tuple:
     """Return (prior_session_id, continuation_index) for bounded --continue-run across the full lineage."""
     if not run_id:
         return None, 0
@@ -587,8 +570,8 @@ def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, contract_
     if prior is None:
         raise SwarmError("usage", "no implement receipt %s in this repository" % run_id)
     pbody = prior["body"]
-    if pbody["contract_sha256"] != contract_digest:
-        raise SwarmError("usage", "cannot continue %s: contract changed since that run" % run_id)
+    if pbody["contract_sha256"] != terms_digest:
+        raise SwarmError("usage", "cannot continue %s: its contract, or what confines a run, has changed since; begin anew without --continue-run" % run_id)
     if not pbody["session_id"]:
         raise SwarmError("usage", "cannot continue %s: prior run recorded no session_id" % run_id)
     lineage = _continuation_lineage(impls, run_id)
@@ -675,19 +658,20 @@ def _uncleaned_violations(repo: gitio.Repo, ledger: receipts.Ledger, contract: w
 
 def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contract: work_ops.Contract) -> dict:
     """The worktree as it was before a run that did not end cleanly. What it did, by git and by its events, has to pass as that of any other."""
-    rid, pgid = orphan["run_id"], orphan.get("pgid")
-    record = work_ops.work_run_path(store, rid)
+    rid, pgid, record = orphan["run_id"], orphan.get("pgid"), work_ops.work_run_path(store, orphan["run_id"])
     if claude_backend._is_count(pgid) and proc.group_alive(pgid):  # it still writes, so nothing that is looked at now would hold
         raise SwarmError("state_locked", "previous implement run %s child process group %d is still running; wait for it or end it, or delete %s when "
                          "that is another program by now" % (rid, pgid, record))
+    loose = ", and what %s started may still be running, so end that first" % rid if orphan.get("cleanup", "confirmed") != "confirmed" else ""
     before = {path: tuple(mark) for path, mark in orphan["pre_state"].items()}
     log, tools = store.log_path(rid), frozenset(IMPLEMENT_TOOLS)
-    seen = _read_work_stream(log, repo.root, tools, resumed=orphan.get("session_id")) if os.path.isfile(log) else _WorkStream(repo.root, tools)
+    seen = _read_work_stream(log, repo.root, tools) if os.path.isfile(log) else _WorkStream(repo.root, tools)
     touched = sorted({*work_ops.diff_worktree_state(repo, before), *seen.written_paths})
-    problems = _isolation_problems(seen, False) + work_ops.crashed_scope(orphan, touched, contract)
+    unconfined = [] if orphan.get("restricted") is True else [("isolation_violation", "it started without --restricted")]
+    problems = unconfined + _isolation_problems(seen, False) + work_ops.crashed_scope(orphan, touched, contract)
     if problems:
-        raise SwarmError(problems[0][0], "implement run %s did not end cleanly (%s); inspect the worktree, then delete %s to go on without that run" % (
-            rid, "; ".join(text for _, text in problems), record))
+        raise SwarmError(problems[0][0], "implement run %s did not end cleanly (%s)%s; inspect the worktree, then delete %s to go on without that run" % (
+            rid, "; ".join(text for _, text in problems), loose, record))
     return before
 
 
@@ -728,8 +712,8 @@ def _load_design(ledger: receipts.Ledger, design_id: str | None) -> tuple:
     return arch, design_raw
 
 
-def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False, resumed: str | None = None) -> _WorkStream:
-    seen = _WorkStream(root, allowed_tools, ephemeral_spills, resumed)
+def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset, resumed: str | None = None) -> _WorkStream:
+    seen = _WorkStream(root, allowed_tools, resumed)
     with open(log_path, "rb") as handle:
         for line in handle:
             seen.add(line)
@@ -829,7 +813,7 @@ def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, 
         scan_map["design.md"] = design_raw
     work_ops.scan_inputs(scan_map)
     backend, ledger = _probed(store)
-    resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, contract.digest)
+    resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, _terms_sha256(contract))
     pre_state = work_ops.capture_worktree_state(repo)
     prior_dirty = _uncleaned_violations(repo, ledger, contract, pre_state)
     if prior_dirty:
@@ -866,7 +850,7 @@ def _start_work_run(store: receipts.Store, repo: gitio.Repo, wt_id: str, run_id:
         "schema_version": 1, "run_id": run_id, "worktree_id": wt_id, "worktree_path": os.path.realpath(repo.root),
         "contract_sha256": contract.digest, "pre_state": {k: list(v) for k, v in pre_state.items()},
         "contract": {"allowed_paths": list(contract.allowed_paths), "forbidden_paths": list(contract.forbidden_paths)},
-        "session_id": resume_session, "started_ns": base.now_ns(),
+        "session_id": resume_session, "started_ns": base.now_ns(), "restricted": True,
     }
 
     def note(**learned) -> None:
@@ -980,7 +964,7 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
         "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),
         "reasons": list(dict.fromkeys(code for code, _ in problems)),
         "session_id": seen.session_id, "continued_from": order.continue_run, "continuation_index": cont_index,
-        "contract_sha256": contract.digest, "worktree_id": wt_id,
+        "contract_sha256": _terms_sha256(contract), "worktree_id": wt_id,
         "scope_violated": bool(violating), "violating_paths": violating, "violating_fingerprints": _violating_fps(repo.root, left_behind),
         "changed_paths": changed_paths, "applied_operations": applied_ops, "cost_usd": cost_usd, "usage": usage,
         "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,
