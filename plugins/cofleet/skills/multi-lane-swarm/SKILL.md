@@ -41,8 +41,8 @@ same list from `cofleet.py verify --json` (`command` follows `cofleet.py`). When
 | `escalate_human` | One [`DECISION`](../architect-implement/SKILL.md#when-to-ask-the-user) to the user, once. |
 | `ready_to_ship` | The reviews are complete; that says nothing of tests. Once the lane has run those of the final tree, it asks for the `ship` slot. Nothing but `verify` with exit 0 releases a change. |
 
-**Who works.** Claude Opus 5.6 at `xhigh` designs, implements what is complex, and reviews. Codex `gpt-6.3-astra` at `xhigh` reviews
-where `next_actions` names it: as the second family on `high` risk, or as the lone vote for Claude's code. Gemini workers run the
+**Who works.** Claude Opus 5.6 at `xhigh` designs, implements what is complex, reviews, and settles what is not `critical`. Codex
+`gpt-6.3-astra` at `xhigh` reads a change blind once, where `next_actions` names it: as the second family on `high` risk, or for Claude's code. Gemini workers run the
 failing test first, quick consumer sweeps, builds, tests, `ship`, CI and `retro`, and take docs, pure tests and single-file edits of up to 10 lines.
 
 ## 2. Topology and lane briefs
@@ -131,9 +131,9 @@ Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
   3. Save the critic's raw JSON unchanged and run
      `cofleet.py review --import-host-report /abs/view/report.json --host-model "NAME"` (add `--host-family` if not Gemini).
 - **Who approves:** a non-author family (`implement` counts as `claude`, Gemini worker needs `--author gemini`). Routine takes
-  one vote (`next_actions`); `high` risk takes two (Gemini code needs Codex, not a Gemini critic).
-- **After a fix:** run `cofleet.py review --author <family> --delta` by the raising family alongside what `next_actions` names
-  ([closing rules](../cross-review/references/high-risk.md#findings-that-stay-open)).
+  one vote (`next_actions`); `high` risk takes two (Gemini code needs Codex, not a Gemini critic). The second family looks once.
+- **After a fix:** run `cofleet.py review --author <family> --delta` by Claude Code, and by Codex only when `next_actions` names it for
+  a `critical` finding ([closing rules](../cross-review/references/high-risk.md#findings-that-stay-open)).
 - **Disputes & stop-the-line:** `minor` notes never block (keep in receipts; mention to user only if actionable; never ask for
   a waiver, dispute, or commit for one alone). Dispute wrong or out-of-scope `open_blocking` findings on the same tree
   (`review --author <family> --delta --dispute --attach rebuttal.md`; [rules](../cross-review/SKILL.md#when-a-finding-is-wrong)).

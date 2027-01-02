@@ -44,16 +44,16 @@ Unified CLI commands: `doctor`, `review`, `architect`, `implement`, `verify`, `w
 | "May I push this?", or "what is next?" | `verify --json`, then [Reading holds](#reading-holds) |
 | `redesign_required`, or `rework_cap` holds | Stop mending, and see [When mending does not end](#when-mending-does-not-end) |
 
-The risk is `routine` or `high`. The CLI takes it from the paths and the size of the diff: CI, build files, lock files,
-infrastructure, plugins and skills, security, migrations, locks, more than 400 changed lines, and more. `--risk high`
-raises it; nothing but a waiver of the user lowers it.
+The risk is `routine` or `high`. The CLI takes it from the paths, by what nobody can take back: CI, build and lock files,
+infrastructure, hooks, security, migrations, schemas, locks. Neither size nor a skill or prompt makes a change `high`, unless
+`.cofleet.json` names it. `--risk high` raises it; only a waiver of the user lowers it.
 
 Who does what, when nothing else is said:
 
 - **Risk sets the vote count:** `routine` needs one non-author vote, `high` two families. `verify --json`'s `next_actions`
   names who to ask; start no extra reviewer.
-- **Claude Code** (Opus 5.6, `xhigh`) is first; **Codex** (`gpt-6.3-astra`, `xhigh`) is the second family or the lone vote for
-  Claude's code.
+- **Claude Code** (Opus 5.6, `xhigh`) is first, and settles all that is not `critical`. **Codex** (`gpt-6.3-astra`, `xhigh`)
+  reads a change blind once: as the second family, or for Claude's code.
 - **Host (you):** run builds, tests, red-before-fix, and a quick consumer sweep—reviewers only read, and the CLI runs no tests.
 - **`blind-critic`:** off-board subagent (`invoke_subagent`) on a snapshot; third view, or second family without Codex.
 
@@ -114,9 +114,10 @@ it can only read, and CI does that.
 
 ## High-risk review
 
-It takes two approvals of the same tree, from two families of models. Each family reads the change blind once, and [after that](#after-findings) a clean `--delta` run of the CLI is its vote. The second one comes from a family that
-wrote no part of the change, for as long as such a one can be asked: when Gemini wrote it, take `--backend codex` and not a
-critic on Gemini. The order is up to you, and [high-risk.md](./references/high-risk.md) has the whole way:
+It takes the vote of Claude Code and one blind look of a second family, which stands from then on. [After a fix](#after-findings)
+one clean `--delta` run of Claude Code is enough. The second family wrote no part of the change, for as long as such a one can
+be asked: when Gemini wrote it, take `--backend codex` and not a critic on Gemini. The order is up to you, and
+[high-risk.md](./references/high-risk.md) has the whole way:
 
 1. The CLI review, as above.
 2. Antigravity's own blind critic, on a snapshot of its own:
@@ -154,17 +155,15 @@ A finding is open until something closes it. A new review that does not mention 
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta
 ```
 
-   A `critical` or `high` finding is closed by the family that raised it, or by two others together, and only while nobody
-   says `open` of the same tree. So have the delta run done by the reviewer that found it, and see
-   [who closes what](./references/high-risk.md#findings-that-stay-open).
-   When the CLI prints `REVIEW_UNSOUND`, the run left something material unchecked, and closes no such finding.
+   Claude Code settles each `high` finding, whoever raised it. A `critical` one is closed by the family that raised it, or by
+   two others together, while nobody says `open` of the same tree: [who closes what](./references/high-risk.md#findings-that-stay-open).
+   When the CLI prints `REVIEW_UNSOUND`, the run left something material unchecked, and closes neither.
 
-4. Have the same tree approved. A clean CLI `--delta` run is the vote of its family once that has read the whole change blind,
-   however much was mended since and in however many rounds: [all conditions](./references/high-risk.md#when-a-delta-run-is-enough).
-   Only `redesign_required` or a rebase asks for a blind `review` again. What is needed beside it may run at the same time:
-   - **routine**: nothing, when its family wrote no part of the change;
-   - **high**: the vote of the second family. Claude gives the first one, and Codex can give the second by `--delta` too. The
-     `blind-critic` always looks blind.
+4. That one run is the vote for the new tree as well, however much was mended and in however many rounds
+   ([all conditions](./references/high-risk.md#when-a-delta-run-is-enough)). On `routine` it does alone, also for what Claude
+   wrote once another family has read that blind. On `high` it stands beside the blind look of the second family. Codex or the
+   critic looks again only after `redesign_required` or a rebase, when a file of high risk came in that it has not read, or by
+   `--delta` at a `critical` finding of its own.
 
 `verify` says whether that was enough. When it still says `review_missing` or `second_family_missing`, run what its
 `next_actions` name.
@@ -185,14 +184,15 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta
 
 - `rebuttal.md` (in English) cites the code or documented boundary that refutes each finding: only checkable facts, never
   author, round, or remaining work. The reviewer takes it as a claim.
-- Ask the raiser and a second family (`--backend codex`, or `--export-view` for the critic); both may run in parallel.
+- At a `critical` finding ask the raiser and a second family (`--backend codex`, or `--export-view` for the critic) in parallel.
 
 | Severity | What settles it as `withdrawn` |
 |---|---|
-| `critical`, `high` | the raiser **and** one non-author (two non-authors when the raiser cannot be asked here) |
+| `high` | Claude Code alone, also against the raiser. `verify` then notes `arbitrated: …`: tell the user |
+| `critical` | the raiser **and** one non-author (two non-authors when the raiser cannot be asked here) |
 
-- An `open` on a `critical` or `high` finding is never outvoted. Then mend it, or take it to the user as a
-  [`DECISION`](../architect-implement/SKILL.md#when-to-ask-the-user).
+- An `open` on a `critical` finding, or of Claude Code on a `high` one, is never outvoted. Then mend it, or take it to the
+  user as a [`DECISION`](../architect-implement/SKILL.md#when-to-ask-the-user).
 - `fixed` closes nothing on code that nobody has changed, and neither does a withdrawal without a reason of 20 characters.
 - There is one round for a finding on a tree: whoever has answered is not asked again until the code is another one.
 - When all that a blind review found is withdrawn on its very tree, that review counts as an approval, and the tree does not
@@ -247,7 +247,7 @@ before `ship`. [workflow.md](./references/workflow.md) also has what a repositor
 | `open_blocking` | [After findings](#after-findings) |
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
 | `review_missing` | Run a review of this very tree, on `routine` risk by a family that wrote none of it: blind, unless [a delta run is enough](./references/high-risk.md#when-a-delta-run-is-enough) |
-| `second_family_missing` | Run `review --backend codex`, or export a snapshot for the blind critic. One of a family that wrote a part counts only when no other can be asked |
+| `second_family_missing` | Run a blind `review --backend codex`, or export a snapshot for the critic. A family that wrote a part counts only when no other can be asked |
 | `coverage_gap` | Snapshot files could not be read as text: look at them yourself, and tell the user what they are. At its end stand the ids of the approvals that leave it open, `r-…` |
 | `architect_missing` | Target declares `require_architect_for`: run upfront design via [architect-implement](../architect-implement/SKILL.md) and link it, or ask the user to waive it |
 | `rework_cap` | Four states of this work had blocking findings, or more after a redesign. [When mending does not end](#when-mending-does-not-end) |

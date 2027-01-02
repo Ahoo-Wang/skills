@@ -226,11 +226,7 @@ def _sim_kind(root: str, rel_path: str, sim: dict) -> str:
 def _parents_valid_sim(root: str, rel_path: str, sim: dict) -> bool:
     """Every parent prefix along rel_path must be absent or a directory in both disk and simulated state."""
     parts = rel_path.split("/")
-    for idx in range(1, len(parts)):
-        prefix = "/".join(parts[:idx])
-        if _sim_kind(root, prefix, sim) not in ("absent", "dir"):
-            return False
-    return True
+    return all(_sim_kind(root, "/".join(parts[:idx]), sim) in ("absent", "dir") for idx in range(1, len(parts)))
 
 
 def _mark_parent_dirs(root: str, rel_path: str, sim: dict) -> None:
@@ -241,7 +237,7 @@ def _mark_parent_dirs(root: str, rel_path: str, sim: dict) -> None:
             sim[prefix] = "dir"
 
 
-def _validate_one_op(idx: int, op: dict, contract: Contract, root: str, sim: dict, violations: set) -> None:
+def _validate_one_op(idx: int, op: dict, contract: Contract, root: str, sim: dict, violations: set, for_chmod: tuple) -> None:
     kind = op["op"]
     paths = (op["src"], op["dst"]) if kind == "rename" else (op["path"],)
     for rel in paths:
@@ -262,17 +258,21 @@ def _validate_one_op(idx: int, op: dict, contract: Contract, root: str, sim: dic
         _mark_parent_dirs(root, op["dst"], sim)
         sim[op["src"]], sim[op["dst"]] = "absent", src_kind
     elif kind == "chmod":
-        if _sim_kind(root, op["path"], sim) != "file":
+        if _sim_kind(root, op["path"], sim) not in for_chmod:
             raise SwarmError("usage", "requested_operations[%d]: chmod requires an existing regular file: %s" % (idx, op["path"]))
+        _mark_parent_dirs(root, op["path"], sim)
+        sim[op["path"]] = "file"
 
 
-def validate_operations(ops: list, contract: Contract, repo_root: str) -> tuple:
-    """Atomically validate every operation before mutating a single file. Returns (ops, sorted_violating_paths)."""
+def validate_operations(ops: list, contract: Contract, repo_root: str, is_before: bool = False) -> tuple:
+    """Atomically validate every operation before mutating a single file. Returns (ops, sorted_violating_paths). With `is_before` Claude has not
+    begun yet: what is to be deleted or renamed has to be there already, and only the target of a chmod may still come."""
     _check_raw_ops(ops)
     sim: dict = {}
     violations: set = set()
     for idx, op in enumerate(ops):
-        _validate_one_op(idx, op, contract, repo_root, sim, violations)
+        may_come = is_before and op.get("path") not in sim  # what an operation before this one deletes does not come back
+        _validate_one_op(idx, op, contract, repo_root, sim, violations, ("file", "absent") if may_come else ("file",))
     return list(ops), sorted(violations)
 
 

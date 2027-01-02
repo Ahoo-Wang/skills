@@ -89,5 +89,12 @@
     "change": "owner",
     "why": "Remove local gate runner references from architect-implement/SKILL.md and prompts/upfront.md (PR 2 of 2 removing local shadow-CI gates, design a-c34a83416f2bcf7b): step 7 now commits and hands off directly to cross-review while leaving builds and tests to repository workflows and required CI checks. Rule removed on purpose: requiring cofleet.py gate after implement before handoff.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/103"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "5f11376bbd08",
+    "change": "owner",
+    "why": "Document in architect-implement/SKILL.md (design a-2925fadec031ec3e) that contract requested_operations are validated before launching Claude (chmod exempt for new scripts) and model-repeated operations are deduplicated, and align handoff guidance with the one-look second-family and Claude final-word-on-high review policy. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/104"
   }
 ]

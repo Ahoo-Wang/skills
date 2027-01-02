@@ -322,11 +322,12 @@ def report(verdict="approved", findings=(), dispositions=None, not_checked=(), t
 
 
 class History:
-    """A ledger that grows by one receipt at a time. Its delta runs close findings by the rules of today when it `is_strict`, and else by
-    those from before, as the receipts do that are there already when somebody updates the plugin."""
+    """A ledger that grows by one receipt at a time. Its delta runs close findings by `policy/closing-v2` when it `is_strict`, and else by the
+    rules from before. When it `is_final` those of Claude Code have the last word on a `high` finding too, as all have that the CLI starts today:
+    without that they are receipts that are there already when somebody updates the plugin."""
 
-    def __init__(self, is_strict=False):
-        self.receipts, self.states, self.count, self.is_strict = [], {}, 0, is_strict
+    def __init__(self, is_strict=False, is_final=False):
+        self.receipts, self.states, self.count, self.is_strict, self.is_final = [], {}, 0, is_strict or is_final, is_final
 
     def add(self, kind, about, body):
         self.count += 1
@@ -343,10 +344,12 @@ class History:
 
     def start(self, about, source="cli", mode="blind", authors=("human",), risk="routine", state="running", backend="claude", destination="anthropic:signed-in",
               is_dispute=False, prior_uids=()):
-        from cofleet.receipts import CLOSING_RULES
+        from cofleet.receipts import CLOSING_RULES, FINAL_RULES
         words = {"prompt/delta.md": "0" * 64, **({CLOSING_RULES: "0" * 64} if self.is_strict else {})}  # the first as since v1.1
         if is_dispute:
             words = {"prompt/dispute.md": "0" * 64, CLOSING_RULES: "0" * 64}
+        if self.is_final and (source, backend) == ("cli", "claude"):
+            words[FINAL_RULES] = "0" * 64
         run = self.add("started", about, {
             "source": source, "mode": mode, "backend": "host" if source == "host" else backend,
             "destination": "host" if source == "host" else destination, "authors": list(authors), "declared_risk": risk, "deadline_ns": 1,

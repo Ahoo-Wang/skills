@@ -21,6 +21,7 @@ FAILED = frozenset(("invalid", "backend_failed", "timeout", "interrupted"))
 WORD_RANK = {"open": 0, "withdrawn": 1, "fixed": 2}  # which word of several families on one tree wins; an unknown one is taken for "open"
 CLOSING, SERIOUS = ("fixed", "withdrawn"), ("critical", "high")
 CLOSING_RULES = "policy/closing-v2"  # in input_sha256 of a delta run since not every family may close every finding. One without it counts as before
+FINAL_RULES = "policy/final-v1"  # beside CLOSING_RULES in a delta run of Claude Code since its word settles a `high` finding. An older CLI ignores it, and holds
 DISPUTE_PROMPT = "prompt/dispute.md"  # in input_sha256 of a delta run that was asked whether a finding is one at all, on code that nobody has changed
 MIN_RATIONALE = 20  # characters by which somebody has to say why a finding is none
 FILE_NAME = re.compile(r"(\d{20})-([a-z_]+)-([a-z]-[0-9a-f]{16})\.json\Z")
@@ -63,12 +64,6 @@ def _of(rows: list, key: str) -> set:
     return {row[key] for row in rows} - {None}
 
 
-def _has_merged_key(then: dict, now: dict, merged) -> bool:
-    """Whether `then` shares a commit identity with a commit that reached `now` through a merge (e.g. an amended sub-lane)."""
-    keys = {c["key"] for c in now["commits"] if c["sha"] in merged} if merged else set()
-    return bool(keys and _of(then["commits"], "key") & keys)
-
-
 def relates(then: dict, now: dict, delivered: bool = False, merged=frozenset()) -> bool:
     """Whether a receipt is about an earlier or another state of the same work. What was `delivered` is so only when this change
     holds the very same code once more: a branch that lives on takes neither the findings nor the runs of its last change along."""
@@ -81,7 +76,8 @@ def relates(then: dict, now: dict, delivered: bool = False, merged=frozenset()) 
         return is_same_code
     # An amend with a rebase leaves none of these, and a branch may get a new name. The author and date of a commit stay.
     same_line = (then["branch"] is not None and then["branch"] == now["branch"]) or share("commits", "key")
-    same_work = _has_merged_key(then, now, merged) or (same_line and then["target_ref"] == now["target_ref"])
+    came_in = _of(then["commits"], "key") & {c["key"] for c in now["commits"] if c["sha"] in merged}  # by a merge, as an amended lane does
+    same_work = bool(came_in) or (same_line and then["target_ref"] == now["target_ref"])
     return same_work and share("changed", "path")
 
 
@@ -145,7 +141,9 @@ class Word:
     receipt: dict
     is_strict: bool  # by CLOSING_RULES
     is_dispute: bool
-    is_own: bool  # of the family that has raised the finding, when that has a name
+    is_own: bool  # of the family that has raised the finding, when that has a name, or final
+    is_ours: bool  # of Claude Code, as the CLI has started it. The host may claim any family for its critic
+    is_final: bool  # by FINAL_RULES: of Claude Code on a `high` finding, never on a `critical` one, when it shows what it read and names its model
 
     @property
     def subject(self) -> dict:
@@ -172,7 +170,7 @@ def _word_on(uid: str, finding: dict, raised: dict, receipt: dict, is_strict: bo
     if not counts or (not is_strict and (raised["body"]["source"], body["source"]) == ("cli", "host")):
         return None
     entry = next((entry for entry in body["report"]["prior_dispositions"] if entry["uid"] == uid), None)
-    if entry is None or (is_strict and entry["status"] in CLOSING and finding["severity"] in SERIOUS and is_unsound(body, finding["file"])):
+    if entry is None or (is_strict and entry["status"] in CLOSING and is_unsound(body, finding["file"])):
         return None
     if is_dispute:
         return _in_dispute(entry)
@@ -180,7 +178,8 @@ def _word_on(uid: str, finding: dict, raised: dict, receipt: dict, is_strict: bo
 
 
 def _words(uid: str, raised: dict, receipts: list) -> list:
-    """Every word on a finding since it was raised, that of the run that began last first."""
+    """Every word on a finding since it was raised, that of the run that began last first. Where the last that Claude Code has said of some code is
+    final, nobody else is heard on that code, whoever spoke first."""
     finding, later, found = dict(blocking(raised))[uid], [r for r in receipts if r["created_ns"] > raised["created_ns"]], []
     runs = {r["id"]: r for r in later if r["kind"] == "started"}
     for receipt in reversed(later):
@@ -190,29 +189,33 @@ def _words(uid: str, raised: dict, receipts: list) -> list:
         is_strict = is_dispute or CLOSING_RULES in asked
         said = _word_on(uid, finding, raised, receipt, is_strict, is_dispute)
         if said:
-            is_own = is_strict and receipt["body"]["family"] == raised["body"]["family"] != "other"
-            found.append(Word((run if is_strict else receipt)["created_ns"], said, receipt, is_strict, is_dispute, is_own))
-    return sorted(found, key=lambda word: word.at, reverse=True)
+            body = receipt["body"]
+            is_ours = (body["source"], body["family"]) == ("cli", "claude")
+            is_shown = (body["read_evidence"], body["observed_model"] is not None) == ("tool_exact", True)
+            is_final = (is_ours, is_shown, is_strict, FINAL_RULES in asked, finding["severity"]) == (True, True, True, True, "high")
+            is_own = is_final or (is_strict and body["family"] == raised["body"]["family"] != "other")
+            found.append(Word((run if is_strict else receipt)["created_ns"], said, receipt, is_strict, is_dispute, is_own, is_ours, is_final))
+    found.sort(key=lambda word: word.at, reverse=True)
+    last = [next((one for one in found if one.is_ours and not changed(one.subject, word.subject)), word) for word in found]
+    return [word for word, one in zip(found, last) if word.is_ours or not one.is_final]
 
 
-def _may_close(finding: dict, raised: dict, words: list, now: dict, authors) -> bool:
-    """Whether they who closed a finding may: its own family, or one that did not write the change; for a serious one two others that call it
-    fixed. What each of them said has to close it for the state `now`. What was said before an older state was found wanting is over. A run from
-    before CLOSING_RULES is worth as much as its own family, unless somebody has left the finding open since: then it speaks for its real one
-    alone. Of "other" a word that speaks for its real family closes nothing: nobody knows whether two are one. What was said in a dispute has
-    rules of its own."""
-    own, closers, is_serious, is_reopened = raised["body"]["family"], {}, finding["severity"] in SERIOUS, False
+def _may_close(finding: dict, raised: dict, words: list, now: dict) -> bool:
+    """Whether they who closed a finding may: its own family, Claude by a final word, or two others that call it fixed. What each of them said
+    has to close it for the state `now`. What was said before an older state was found wanting is over. A run from before CLOSING_RULES is worth
+    as much as its own family, unless somebody has left the finding open since: then it speaks for its real one alone. Of "other" a word that
+    speaks for its real family closes nothing: nobody knows whether two are one. What was said in a dispute has rules of its own."""
+    own, closers, is_reopened = raised["body"]["family"], {}, False
     for word in words:
         if word.said == "open" and word.subject["head_tree"] != words[0].subject["head_tree"]:
             break
         is_reopened |= word.said == "open"
-        is_named = word.is_strict or is_reopened
+        is_named = is_reopened or (word.is_strict and not word.is_final)
         family = word.receipt["body"]["family"] if is_named else own
         is_nobody = word.is_dispute or (is_named and family == "other")
-        if not is_nobody and closes(word.said, finding["file"], raised["subject"], word.subject, now, word.is_own):
+        if not is_nobody and closes(word.said, finding["file"], raised["subject"], word.subject, now, word.is_own and not is_reopened):
             closers.setdefault(family, word.said)
-    others = {family for family, said in closers.items() if said == "fixed" or not is_serious}
-    return own in closers or (len(others) > 1 if is_serious else bool(others - set(authors)))
+    return own in closers or list(closers.values()).count("fixed") > 1
 
 
 def _spot(file: str, state: dict, blobs: dict | None):
@@ -235,26 +238,27 @@ def is_same_spot(file: str, a: dict, b: dict, blobs: dict | None = None) -> bool
     return one is not None and one == other
 
 
-_is_same_spot = is_same_spot
-
-
 def _is_none(said: list, own: str, authors, reachable) -> bool:
-    """Whether a dispute has shown that a finding is none. That takes the family that raised it and one more that did not write the change, or
-    two of these when the first cannot be asked here, and it stays for as long as anybody leaves it open: no majority may overrule who still
-    sees a defect."""
-    closers = {word.speaker[0] for word in said if word.is_dispute and word.said == "withdrawn"} - {"other"}
+    """Whether a dispute has shown that a finding is none. A final word does that alone. Else it takes the family that raised it and one more that
+    did not write the change, or two of these when the first cannot be asked here. And it stays for as long as anybody who is heard leaves it
+    open: no majority may overrule who still sees a defect."""
+    taken = [word for word in said if word.is_dispute and word.said == "withdrawn"]
+    closers = {word.speaker[0] for word in taken} - {"other"}
     others = closers - {own, *authors}
     is_away = reachable is not None and own not in reachable
-    return all(word.said != "open" for word in said) and len(others) > (1 if is_away and own not in closers else 0) and (is_away or own in closers)
+    is_agreed = len(others) > (1 if is_away and own not in closers else 0) and (is_away or own in closers)
+    return all(word.said != "open" for word in said) and (is_agreed or any(word.is_final for word in taken))
 
 
 def _dispute_words(file: str, words: list, now: dict, blobs: dict | None) -> dict:
-    """Latest dispute or standing-open word per speaker for the same code (plus any later open)."""
-    near = [(word, _is_same_spot(file, word.subject, now, blobs)) for word in words]
+    """Latest dispute or standing-open word per speaker for the same code (plus any later open). A final one answers for all that came before it."""
+    near = [(word, is_same_spot(file, word.subject, now, blobs)) for word in words]
     since = next((word.at for word, is_near in near if is_near and word.is_dispute), None)
+    final = next((word.at for word, is_near in near if is_near and word.is_dispute and word.is_final), 0)
     said: dict = {}
     for word, is_near in near if since is not None else ():
-        if (is_near and (word.is_dispute or word.said == "open")) or (word.said == "open" and word.at > since):
+        is_here = is_near and word.at >= final and (word.is_dispute or word.said == "open")
+        if is_here or (word.said == "open" and word.at > since):
             said.setdefault(word.speaker, word)
     return said
 
@@ -268,7 +272,7 @@ def _taken_back(uid: str, raised: dict, words: list, now: dict, authors, reachab
     said = _dispute_words(dict(blocking(raised))[uid]["file"], words, now, blobs)
     if not _is_none(list(said.values()), raised["body"]["family"], authors, reachable):
         return None
-    return next(word for word in said.values() if word.is_dispute and word.said == "withdrawn")
+    return min((word for word in said.values() if word.is_dispute and word.said == "withdrawn"), key=lambda word: not word.is_final)
 
 
 def _on_tree(words: list, tree: str) -> list:
@@ -288,7 +292,7 @@ def _left_open(finding: dict, words: list, by: Word, now: dict) -> Word | None:
     return None
 
 
-def _verdict(uid: str, raised: dict, words: list, now: dict | None, authors) -> tuple:
+def _verdict(uid: str, raised: dict, words: list, now: dict | None) -> tuple:
     """(status, the word that it goes by). On the latest tree that has a word on it, each family's last one counts, and the strictest of these
     wins. One that closes is "open" all the same as long as they who said so may not close it, for the state `now` or else for that tree. And
     what is still "open" on the very tree of `now`, or in the same code, is so whatever was said of another one since."""
@@ -297,7 +301,7 @@ def _verdict(uid: str, raised: dict, words: list, now: dict | None, authors) -> 
     by = min(held or here, key=lambda word: (WORD_RANK[word.said], not word.is_own, -word.receipt["created_ns"]))
     if by.said not in CLOSING:
         return by.said, by
-    if not _may_close(finding, raised, words, now or by.subject, authors):
+    if not _may_close(finding, raised, words, now or by.subject):
         return "open", by
     left = _left_open(finding, words, by, now) if now else None
     return ("open", left) if left else (by.said, by)
@@ -311,7 +315,7 @@ def _decide(uid: str, raised: dict, receipts: list, authors=frozenset(), now: di
     back = _taken_back(uid, raised, words, now or words[0].subject, authors, reachable, blobs)
     if back:
         return "withdrawn", back, True
-    said, by = _verdict(uid, raised, words, now, authors)
+    said, by = _verdict(uid, raised, words, now)
     file = dict(blocking(raised))[uid]["file"]
     return said, by, closes(said, file, raised["subject"], by.subject, now or by.subject, by.is_own)
 
@@ -328,20 +332,18 @@ def is_closed(uid: str, raised: dict, receipts: list, authors, now: dict, reacha
     return _decide(uid, raised, receipts, authors, now, reachable, blobs)[2]
 
 
-def is_taken_back(uid: str, raised: dict, receipts: list, authors, reachable=None, blobs: dict | None = None) -> bool:
-    """Whether a finding turned out to be none by a dispute on the very state in which it was raised. One on a later state may go by what was
-    added there, so it says nothing about this one."""
-    here = [word for word in _words(uid, raised, receipts) if word.said == "open" or not changed(word.subject, raised["subject"])]
-    return _taken_back(uid, raised, here, raised["subject"], authors, reachable, blobs) is not None
+def is_taken_back(uid: str, raised: dict, receipts: list, authors, reachable=None, blobs: dict | None = None, now: dict | None = None) -> bool:
+    """Whether a finding turned out to be none by a dispute on the very state in which it was raised, or else on that of `now`. One on a later
+    state may go by what was added there, so it says nothing about the one before."""
+    at = now or raised["subject"]
+    here = [word for word in _words(uid, raised, receipts) if word.said == "open" or not changed(word.subject, at)]
+    return _taken_back(uid, raised, here, at, authors, reachable, blobs) is not None
 
 
 def said_here(uid: str, raised: dict, receipts: list, now: dict) -> dict:
     """{family: (what it has said last of a finding in the code of `now`, whether that was in a dispute)}"""
-    found: dict = {}
-    for word in _words(uid, raised, receipts):
-        if not changed(word.subject, now):
-            found.setdefault(word.speaker[0], (word.said, word.is_dispute))
-    return found
+    here = [word for word in _words(uid, raised, receipts) if not changed(word.subject, now)]
+    return {word.speaker[0]: (word.said, word.is_dispute) for word in reversed(here)}
 
 
 def closes(said: str | None, file: str, then: dict, by: dict, now: dict, is_own: bool = False) -> bool:
@@ -394,11 +396,9 @@ def with_earlier_states(receipts: list, landed: frozenset, now: dict) -> frozens
 
 
 def named_families(name: str) -> set:
-    tail = name.rsplit("/", 1)[-1]
-    named = {family for family, names in MODEL_NAMES.items() if names.search(tail)}
-    if not named and "/" in name:
-        named = {family for family, names in MODEL_NAMES.items() if names.search(name.rsplit("/", 1)[0])}
-    return named
+    gateway, _, model = name.rpartition("/")
+    by_model, by_gateway = ({family for family, names in MODEL_NAMES.items() if names.search(part)} for part in (model, gateway))
+    return by_model or by_gateway
 
 
 def family_of(usual: str, model: str | None) -> str:

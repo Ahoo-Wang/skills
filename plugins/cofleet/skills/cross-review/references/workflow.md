@@ -12,7 +12,8 @@ Nothing has to be declared. `.cofleet.json` in the root of the repository can ra
 }
 ```
 
-- `high_risk_paths` makes every change that touches one of these files `high`. It can only add to what the CLI finds by itself.
+- `high_risk_paths` makes every change that touches one of these files `high`. It can only add to what the CLI finds by itself. Skills,
+  agents, rules and prompts are `routine` unless they are named here, and so is a file such as `state_machine.py`.
 - `require_architect_for` holds a change with `architect_missing` until a design is linked: when it touches one of the `paths`, spans
   `min_modules` modules or more, or adds a module. Documents, tests and a single file of up to 10 changed lines need none.
 - In both `**` goes through directories, and `*` and `?` stay within one. Write `web/**` for a directory; `web/` matches no file.
@@ -29,7 +30,7 @@ Nothing has to be declared. `.cofleet.json` in the root of the repository can ra
 
 These do not see one another, and may run at the same time on one commit:
 
-- one `review` of each CLI family, in the background: blind, or `--delta` once it has read the change blind;
+- one blind `review` of each CLI family, in the background, or after a fix one `--delta` run of Claude Code;
 - one export for the critic, and the critic on it;
 - the builds and tests that you run yourself. Those in your worktree see what you edit, so leave the files alone until they end.
 

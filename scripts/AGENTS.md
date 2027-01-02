@@ -98,10 +98,14 @@ deleted rule or the receipts proving what breaks without it.
    commits tell it from then on. `routine` risk needs one blind vote of a family
    that wrote nothing, or two distinct families when no such family can be
    reached. Once a non-author family has read the change blind, its clean CLI
-   delta is that vote.
-   `high` risk needs Claude's blind CLI vote and a second family; one that wrote
-   a part counts there only when no other can be reached, noted as
-   `independence: session_only`. When Claude refused the tree
+   delta is that vote, and so is one of Claude that goes by that look, also
+   when Claude wrote the change.
+   `high` risk needs Claude's blind CLI vote and one blind look of a second
+   family, which stands for every later tree; one that wrote a part counts there
+   only when no other can be reached, noted as `independence: session_only`.
+   Each vote is waived by itself. Risk follows what nobody can take back
+   (`risk.py`: CI, build, locks, infrastructure, hooks, schemas, migrations,
+   security), and never the size of a change. When Claude refused the tree
    (`refused_by_model`, which uses up no `run_cap`), a whole blind review by
    Codex and one by the host, at least one of them no author and never a delta,
    stand for both votes, noted as `claude_refused_degraded`.
@@ -115,25 +119,34 @@ deleted rule or the receipts proving what breaks without it.
    `suspected`); `medium` (traced or suspected) is advisory (`verify` lists
    `advisory: medium, …`) and never blocks delivery. `target v2` adds `executed`
    evidence and restricts blockers to `executed` or `traced` evidence.
-   **Closing is enforced (`receipts.py`):** the strictest last word of any
+   **Closing is enforced (`receipts.py`):** on a `high` finding the last word is
+   that of Claude, whoever raised it: a CLI run with `tool_exact` evidence and a
+   named model, never a host report. `verify` notes `arbitrated: …` when it took
+   back alone what another family raised. What nobody can take back is
+   `critical` in every prompt, and there the strictest last word of any
    family on a tree wins (`open` > `withdrawn` > `fixed`, an unknown one is
    `open`), in whatever order parallel runs end; each `other` model has a word
    of its own, and `open` on the current tree outlasts a later `fixed` on
-   another one. `critical`/`high` closes by the family that raised it or by two
+   another one. `critical` closes by the family that raised it or by two
    others together that are both right about the current tree, `withdrawn` only
    by the former; `other` closes nothing. A review whose blocking findings are
-   all waived on the same tree counts as an approval. An unsound review
+   all waived on the same tree, those that it left open included, counts as an
+   approval. An unsound review
    (`REVIEW_UNSOUND`: a material `not_checked`, or the finding's own file in
    `not_checkable`) closes no `critical`/`high` finding; only snapshot
    `not_checkable` files hold with `coverage_gap`, while reviewer-declared
    `not_checked` (`material: true`) surfaces emit a `not_checked_material`
    note. Delta runs carry the marker
-   `policy/closing-v2` in `input_sha256`; receipts without it keep the older
-   rules and their order of writing, so lanes survive an upgrade mid-flight.
-   **Rework:** each CLI family reads the change blind once, and then votes by
-   clean deltas, whatever the size or the number of the fixes. Only a redesign
-   that any run asks for, or a moved merge base, asks for a blind one again; a
-   merged lane's blind review never counts for the branch that merged it.
+   `policy/closing-v2` in `input_sha256`, and those of Claude beside it
+   `policy/final-v1`, never in its place: an older CLI ignores the second one
+   and holds more. Receipts without them keep the older rules and their order of
+   writing, so lanes survive an upgrade mid-flight.
+   **Rework:** each family reads the change blind once, and then one clean delta
+   of Claude is the vote, whatever the size or the number of the fixes. The
+   second family is asked again only for a `critical` finding of its own, or
+   blindly after a redesign that any run asks for, a moved merge base, or when a
+   file that makes the risk high came in that it has not read; a merged lane's
+   blind review never counts for the branch that merged it.
    Anti-churn rules, which the prompts and the critic ask of every reviewer: a
    blocker cites the invariant that it breaks; always-blocking redlines (data
    loss/corruption, security/auth/isolation/secret/concurrency bugs,
@@ -164,10 +177,10 @@ deleted rule or the receipts proving what breaks without it.
    positives and disagreements are settled internally via tests or 3-party
    evidence review: a blocking finding stays open until an eligible `--delta`
    review closes it on a changed tree, a `--delta --dispute` round withdraws it
-   on the same tree, or the user waives it.
+   on the same tree (Claude alone at a `high` one), or the user waives it.
    In `architect --mode converge` Opus may reject a `critical`/`high` claim of
-   another family's audit, which is no review finding (those are never
-   outvoted): the owner is shown every such rejection with its counterproof from
+   another family's audit, which is no review finding (a `critical` one of those
+   is never outvoted): the owner is shown every such rejection with its counterproof from
    the source, the family that raised it may reopen it once with new code
    evidence, and the host never overrules. **Ask the user only when**
    (`target v2`; live CLI still requires confirmation for waivers such as

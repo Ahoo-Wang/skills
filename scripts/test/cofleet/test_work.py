@@ -258,6 +258,56 @@ class WorkTests(sup.RepoCase):
         from cofleet import work_ops
         self.assertFalse(work_ops.Contract(("src/",), ("src/secret.py", "src/private/"), (), "0" * 64).allows("src/Private/new.py"))
 
+    def asked_to(self, *operations, allowed=("src/",)):
+        """The arguments of an implement run whose contract has operations of its own."""
+        contract = self.put("contract-ops.json", json.dumps({"allowed_paths": list(allowed), "requested_operations": list(operations)}))
+        return "implement", "--contract", contract, "--prompt", self.put("p.md", "Work.")
+
+    def test_an_operation_of_the_contract_that_cannot_be_done_stops_it_before_anything_is_spent(self):
+        self.trust()
+        self.fake_work_claude(writes={"src/app.py": "x = 1\n"})
+        os.symlink("app.py", os.path.join(self.repo, "src", "link.py"))
+        gone, there = {"op": "delete", "path": "src/gone.py"}, {"op": "delete", "path": "src/app.py"}
+        for operations, code, error in (
+            ([gone], 64, "usage"), ([{"op": "delete", "path": "src"}], 20, "scope_violation"), ([{"op": "rename", "src": "src/gone.py", "dst": "src/b.py"}], 64, "usage"),
+            ([there, gone], 64, "usage"), ([there, there], 64, "usage"), ([{"op": "chmod", "path": "src/link.py", "mode": "0755"}], 64, "usage"),
+            ([there, {"op": "chmod", "path": "src/app.py", "mode": "0755"}], 64, "usage"), ([{"op": "delete", "path": "README.md"}], 20, "scope_violation"),
+            ([{"op": "delete", "path": "src/../README.md"}], 64, "unsupported_operation"),
+        ):
+            ran = self.swarm(*self.asked_to(*operations))
+            self.assertEqual((ran.code, ran.error, ran.done["receipt"]), (code, error, None), (operations, str(ran)))
+        self.assertEqual((self.calls(), self.receipts().of("implement")), ([], []), "neither Claude nor a receipt")
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "src/app.py")))
+
+    def test_an_operation_that_claude_lists_once_more_is_done_once(self):
+        self.trust()
+        self.commit("more", {"src/drop.py": "bye\n", "src/old.py": "x = 1\n", "src/also.py": "y = 1\n"})
+        drop, move = {"op": "delete", "path": "src/drop.py"}, {"op": "rename", "src": "src/old.py", "dst": "src/new.py"}
+        self.fake_work_claude(result_text="Done.\n```cofleet-ops\n%s\n```\n" % json.dumps([drop, {"op": "delete", "path": "src/also.py"}, move]))
+        ran = self.ok(*self.asked_to(drop, move), "--json")
+        self.assertEqual(ran.result()["applied_operations"], [
+            {"op": "delete", "paths": ["src/drop.py"]}, {"op": "rename", "paths": ["src/old.py", "src/new.py"]}, {"op": "delete", "paths": ["src/also.py"]}])
+        self.assertEqual(sorted(name for name in os.listdir(os.path.join(self.repo, "src"))), ["app.py", "new.py"])
+        [call] = self.calls()
+        self.assertIn("do not list them again", call["prompt"])
+        for operation in (drop, move):
+            self.assertIn(json.dumps(operation, sort_keys=True, separators=(",", ":")), call["prompt"], "it is told what is done without it")
+
+        self.fake_work_claude(writes={"src/app.py": "x = 2\n"})
+        self.ok(*self.asked_to())
+        self.assertNotIn("do not list them again", self.calls()[-1]["prompt"])
+
+    def test_the_mode_of_a_script_that_claude_writes(self):
+        """It is not there when the run begins, and that is no mistake of the contract. When it does not come it is one."""
+        self.trust()
+        script = {"op": "chmod", "path": "src/run.sh", "mode": "0755"}
+        self.fake_work_claude(writes={"src/app.py": "x = 1\n"})
+        ran = self.swarm(*self.asked_to(script))
+        self.assertEqual((ran.code, ran.error, len(self.calls())), (64, "usage", 1), str(ran))
+        self.fake_work_claude(writes={"src/run.sh": "#!/bin/sh\necho hi\n"})
+        self.assertEqual(self.ok(*self.asked_to(script), "--json").result()["applied_operations"], [{"op": "chmod", "paths": ["src/run.sh"]}])
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.repo, "src/run.sh")).st_mode), 0o755)
+
     def test_implement_timeout_preserves_scope_violated_and_partial_usage(self):
         self.trust()
         self.fake_work_claude(writes={"src/app.py": "ok\n", "README.md": "OUT OF SCOPE\n"}, sleep=5)
@@ -2631,6 +2681,65 @@ class NativeConfinementTests(sup.RepoCase):
             self.assertEqual((ran.code, ran.error), (64, "usage"), str(ran))
         self.assertNotEqual(own["body"]["contract_sha256"], plain, "an older CLI goes on with none of ours")
         self.ok(*implement, "--continue-run", own["id"])
+
+    def test_contract_echo_dedup_and_malformed_model_op_paths(self):
+        from cofleet import work, work_ops
+        # Partial echo of overlapping contract renames runs contract once with zero data loss.
+        self.put(os.path.join(self.repo, "src/current.py"), "CUR")
+        self.put(os.path.join(self.repo, "src/next.py"), "NXT")
+        r1 = {"op": "rename", "src": "src/current.py", "dst": "src/previous.py"}
+        r2 = {"op": "rename", "src": "src/next.py", "dst": "src/current.py"}
+        c1 = self.put("c-part.json", json.dumps({"allowed_paths": ["src/"], "requested_operations": [r1, r2]}))
+        contract1, _ = work_ops.load_contract(c1)
+        applied, violations, errors = work._apply_requested_ops(contract1, "```cofleet-ops\n" + json.dumps([r1]) + "\n```", self.repo, True)
+        self.assertEqual((violations, errors, len(applied)), ([], [], 2))
+        for name, expected in (("previous.py", "CUR"), ("current.py", "NXT")):
+            with open(os.path.join(self.repo, "src/" + name), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), expected, name)
+        # Full echo of [rename, chmod] contract pair runs once without usage failure.
+        self.put(os.path.join(self.repo, "src/old.sh"), "#!/bin/sh\n")
+        pair = [{"op": "rename", "src": "src/old.sh", "dst": "src/new.sh"}, {"op": "chmod", "path": "src/new.sh", "mode": "0755"}]
+        c2 = self.put("c-pair.json", json.dumps({"allowed_paths": ["src/"], "requested_operations": pair}))
+        contract2, _ = work_ops.load_contract(c2)
+        applied, violations, errors = work._apply_requested_ops(contract2, "```cofleet-ops\n" + json.dumps(pair) + "\n```", self.repo, True)
+        self.assertEqual((violations, errors, len(applied)), ([], [], 2))
+        # Malformed non-string path returns unsupported_operation instead of TypeError.
+        c3 = self.put("c-bad.json", json.dumps({"allowed_paths": ["src/"]}))
+        contract3, _ = work_ops.load_contract(c3)
+        _, violations, errors = work._apply_requested_ops(contract3, '```cofleet-ops\n[{"op":"delete","path":[]}]\n```', self.repo, True)
+        self.assertEqual(violations, [])
+        self.assertEqual(errors[0][0], "unsupported_operation")
+
+    def test_rename_rotation_preserves_all_files_without_dropping_reused_rename(self):
+        from cofleet import work, work_ops
+        for name, text in (("current", "CUR"), ("staged", "STG"), ("latest", "LAT")):
+            self.put(os.path.join(self.repo, "src/" + name), text)
+        cpath = self.put("c-rot.json", json.dumps({"allowed_paths": ["src/"]}))
+        contract, _ = work_ops.load_contract(cpath)
+        ops = [
+            {"op": "rename", "src": "src/current", "dst": "src/backup"},
+            {"op": "rename", "src": "src/backup", "dst": "src/archive"},
+            {"op": "rename", "src": "src/staged", "dst": "src/current"},
+            {"op": "rename", "src": "src/current", "dst": "src/backup"},
+            {"op": "rename", "src": "src/latest", "dst": "src/current"},
+        ]
+        applied, violations, errors = work._apply_requested_ops(contract, "```cofleet-ops\n" + json.dumps(ops) + "\n```", self.repo, True)
+        self.assertEqual((violations, errors), ([], []))
+        self.assertEqual(len(applied), 5)
+        for name, expected in (("archive", "CUR"), ("backup", "STG"), ("current", "LAT")):
+            with open(os.path.join(self.repo, "src/" + name), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), expected, name)
+
+    def test_preflight_rejects_impossible_chmod_file_vs_dir_in_either_order(self):
+        from cofleet import base, work_ops
+        self.put(os.path.join(self.repo, "src/old.py"), "x = 1\n")
+        cpath = self.put("c-chmod-dir.json", json.dumps({"allowed_paths": ["src/"]}))
+        contract, _ = work_ops.load_contract(cpath)
+        chmod_op = {"op": "chmod", "path": "src/tool", "mode": "0755"}
+        rename_op = {"op": "rename", "src": "src/old.py", "dst": "src/tool/main.py"}
+        for seq in ([chmod_op, rename_op], [rename_op, chmod_op]):
+            with self.assertRaises(base.SwarmError):
+                work_ops.validate_operations(seq, contract, self.repo, is_before=True)
 
 
 if __name__ == "__main__":

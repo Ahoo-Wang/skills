@@ -18,7 +18,7 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 
 /** A module may import only from a lower layer, and none may outgrow its ceiling. */
 const MODULES = {
-  "base.py": [0, 169], "risk.py": [0, 217],
+  "base.py": [0, 169], "risk.py": [0, 200],
   "schema.py": [1, 150], "proc.py": [1, 310],
   "gitio.py": [2, 441], "leak.py": [2, 330], "config.py": [2, 174], "receipts.py": [2, 599], "backends/__init__.py": [2, 135],
   "view.py": [3, 530], "policy.py": [3, 1011], "backends/claude.py": [3, 436], "backends/codex_app_server.py": [3, 700],

@@ -970,7 +970,7 @@ class Dispute(TempCase):
         self.assertEqual((self.is_over(now=later), never()), (True, False), "they may have gone by what was added in the other file")
 
     def test_its_receipt_is_as_the_schema_of_v1_has_it(self):
-        rules = {"input_sha256": {receipts.DISPUTE_PROMPT: "0" * 64, receipts.CLOSING_RULES: "0" * 64}, "prior_uids": ["f-" + "0" * 12]}
+        rules = {"input_sha256": dict.fromkeys((receipts.DISPUTE_PROMPT, receipts.CLOSING_RULES, receipts.FINAL_RULES), "0" * 64), "prior_uids": ["f-" + "0" * 12]}
         store = Store("a/b")
         store.append("started", subject(1), dict(started(), mode="delta", **rules))
         ledger = store.load()
@@ -1035,6 +1035,96 @@ class Dispute(TempCase):
         self.found(file=COMPOSED).say("claude", "gemini")
         for other, expected in (("src/b.py", True), (APART, False)):
             self.assertIs(self.is_over(now=subject(2, files=("src/a.py", other), blobs={"src/a.py": 1})), expected, ascii(other))
+
+
+class Final(unittest.TestCase):
+    """Since FINAL_RULES the last word on a `high` finding is that of Claude Code, whoever raised it. About a `critical` one nothing is new: the
+    classes before this one have that, and what a receipt without the marker is worth."""
+
+    ALL, BOTH = frozenset(("claude", "gemini", "openai")), ("src/a.py", "src/b.py")
+
+    def found(self, severity="high", family="openai"):
+        """What a blind run of a family has found in tree 1."""
+        self.history = History(is_final=True)
+        self.raised = self.history.review(subject(1), outcome="changes_requested", family=family, source="host" if family == "gemini" else "cli",
+                                          findings=[finding(severity=severity)])
+        self.uid = self.raised["body"]["finding_index"][0]["uid"]
+        return self
+
+    def say(self, family, status="fixed", about=None, **more):
+        """A plain delta run, on tree 2 when nothing else is said."""
+        self.history.review(about or subject(2), **dict({
+            "mode": "delta", "family": family, "source": "host" if family == "gemini" else "cli", "dispositions": {self.uid: status},
+            "outcome": "changes_requested" if status == "open" else "approved"}, **more))
+        return self
+
+    def dispute(self, family, said="withdrawn", about=None, **more):
+        self.history.dispute(about or subject(1), [self.uid], family, said, **more)
+        return self
+
+    def is_over(self, now=None):
+        """For Claude as an author too: who would look again otherwise is the one that wrote it."""
+        return receipts.is_closed(self.uid, self.raised, self.history.receipts, frozenset(("claude",)), now or subject(2), self.ALL)
+
+    def test_the_marker_stands_beside_the_one_before_it(self):
+        self.assertEqual((receipts.CLOSING_RULES, receipts.FINAL_RULES), ("policy/closing-v2", "policy/final-v1"), "an older CLI goes by the first")
+
+    def test_it_settles_what_any_family_has_raised(self):
+        for family in ("claude", "openai", "gemini", "other"):
+            for status in ("fixed", "withdrawn"):
+                self.assertTrue(self.found("high", family).say("claude", status).is_over(), (family, status))
+                self.assertIs(self.found("critical", family).say("claude", status).is_over(), family == "claude", (family, status))
+
+    def test_in_a_dispute_it_does_alone_whoever_spoke_first(self):
+        for severity, expected in (("high", True), ("critical", False)):
+            for other in ("openai", "gemini"):
+                self.assertIs(self.found(severity).dispute(other, "open").dispute("claude").is_over(subject(1)), expected, (severity, other))
+                self.assertIs(self.found(severity).dispute("claude").dispute(other, "open").is_over(subject(1)), expected, (severity, other))
+        self.assertEqual(self.found().dispute("claude").history.receipts[-1],
+                         receipts.last_word(self.uid, self.raised, self.history.receipts, frozenset(), subject(1), self.ALL)[1])
+
+    def test_what_it_leaves_open_nobody_else_closes(self):
+        self.assertFalse(self.found().say("claude", "open").say("openai", "fixed").is_over(), "not even who raised it")
+        self.assertTrue(self.say("claude", "fixed").is_over())
+        self.assertFalse(self.found().dispute("claude").dispute("claude", "open").is_over(subject(1)), "its last word counts, and not its first")
+
+    def test_what_the_run_has_to_be(self):
+        for more, expected in (
+            ({}, True), ({"read_evidence": "none"}, False), ({"model": None}, False), ({"source": "host"}, False),
+            ({"outcome": "timeout"}, False), ({"not_checked": (gap("the schema"),)}, False), ({"not_checkable": ("src/a.py",)}, False),
+            ({"not_checkable": ("logo.png",)}, True), ({"not_checked": (gap("the tests", material=False),)}, True),
+        ):
+            self.assertIs(self.found().say("claude", **more).is_over(), expected, more)
+            self.assertIs(self.found().dispute("claude", **more).is_over(subject(1)), expected, more)
+        self.assertEqual((self.found().say("other").is_over(), self.found().dispute("other").is_over(subject(1))), (False, False), "another model answered")
+        self.assertFalse(self.found().dispute("claude", rationale="no").is_over(subject(1)), "it has to say why")
+        self.assertFalse(self.found().dispute("claude", "fixed").is_over(subject(1)), "nobody has changed the code")
+
+    def test_a_run_from_before_is_worth_what_it_was(self):
+        self.found().history.is_final = False
+        self.assertFalse(self.say("claude").is_over())
+        self.history.is_final = True
+        self.assertTrue(self.say("claude").is_over(), "one of today settles it")
+        self.found().dispute("claude").history.is_final = False
+        self.assertFalse(self.dispute("claude", "open").is_over(subject(1)), "an older CLI beside it holds more, and never less")
+
+    def test_it_answers_for_what_was_said_of_the_same_code_and_not_for_what_comes_later(self):
+        """Work went on in another file before Claude was asked. On tree 1 itself nobody has answered Codex."""
+        elsewhere, later = (subject(tree, files=self.BOTH, blobs={"src/a.py": 1}) for tree in (2, 3))
+        self.found().dispute("openai", "open").dispute("claude", about=elsewhere)
+        self.assertEqual((self.is_over(elsewhere), self.is_over(later), self.is_over(subject(1))), (True, True, False))
+        self.assertFalse(self.is_over(subject(4)), "the file is another one, so somebody has to look again")
+        self.say("openai", "open", later)
+        self.assertFalse(self.is_over(later), "who sees it in a later state is heard")
+        self.assertTrue(self.dispute("claude", about=later).is_over(later), "until Claude has looked at that one too")
+
+    def test_reopening_invalidates_earlier_final_credit_for_later_prefinal_fixed(self):
+        self.found().say("claude", "fixed")
+        self.history.is_final = False
+        self.say("claude", "open").say("claude", "fixed")
+        self.assertFalse(self.is_over(), "pre-final fixed cannot inherit superseded final credit after an intervening open")
+        self.history.is_final = True
+        self.assertTrue(self.say("claude", "fixed").is_over(), "a fresh final fixed closes it")
 
 
 class Landed(unittest.TestCase):

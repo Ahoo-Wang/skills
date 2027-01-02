@@ -10,6 +10,7 @@ from _support import CONFIG, HERE, REASON, RepoCase, environment, finding
 from cofleet import backends, policy
 from cofleet.backends import RunRequest, ViewChange, ViewIndex, claude as _claude  # noqa: F401
 from cofleet.backends.codex_app_server import CodexAppServerBackend, child_env
+from cofleet.receipts import FINAL_RULES
 
 FAKE_CODEX = os.path.join(HERE, "fake_codex.py")
 CODEX_REVIEW = ("review", "--author", "gemini", "--backend", "codex")
@@ -458,8 +459,8 @@ class CodexEndToEnd(CodexCase):
             self.assertEqual(stream._action_read_path({"type": "read", "command": good_cmd, "path": target}), "diffs/0001.patch", good_cmd)
 
 
-class CodexDelta(CodexCase):
-    """On high risk a delta run of Codex does for its next blind one, however much has changed since the last of these."""
+class CodexLook(CodexCase):
+    """On high risk the one blind look of Codex stands, however much has changed since. It is asked again about what was `critical` alone."""
 
     change = {".github/workflows/ci.yml": "on: push\n", "src/app.py": "def one():\n    return 2\n"}
     fix = {"src/app.py": "def one():\n    return 3\n"}  # two production lines
@@ -473,8 +474,10 @@ class CodexDelta(CodexCase):
     def last(self):
         return self.receipts().of("review")[-1]
 
-    def note(self, slot, delta, anchor):
-        return "\nnote:   %s: delta run %s, after the blind review %s\n" % (slot, delta["body"]["run_id"], anchor["id"])
+    def notes(self, look, delta=None, anchor=None):
+        """What `verify` says of the votes: of the look of Codex, and of a delta run of Claude Code when that is the first one."""
+        first = ["\nnote:   first_vote: delta run %s, after the blind review %s\n" % (delta["body"]["run_id"], anchor["id"])] if delta else []
+        return first + ["\nnote:   second_vote: the one blind look %s, at another tree of this work\n" % look["id"]]
 
     def settled_by_claude(self):
         """Claude Code finds something and Codex nothing. After the fix a delta run of Claude Code says that it is gone."""
@@ -486,57 +489,51 @@ class CodexDelta(CodexCase):
         self.assertEqual(self.ok(*CLAUDE_REVIEW, "--delta").done["outcome"], "approved")
         return self.receipts().of("review")
 
-    def test_a_delta_run_of_each(self):
-        ours, theirs, first = self.settled_by_claude()
-        uid = ours["body"]["finding_index"][0]["uid"]
-        out = self.ok("verify", code=20).out
-        for hold in ("review_missing", "second_family_missing"):
-            self.assertIn("\nhold:   %s: " % hold, out)
-        self.assertNotIn("open_blocking", out)
-        self.assertEqual(self.ok(*CLAUDE_REVIEW, "--delta", code=64).error, "nothing_to_recheck", "that one has given its vote")
-
-        # Nothing is open any more, and Codex is asked about the same finding all the same.
-        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta").done["outcome"], "approved")
-        second = self.last()
-        self.assertEqual((second["body"]["family"], second["body"]["mode"], second["body"]["read_evidence"]), ("openai", "delta", "shell_heuristic"))
-        self.assertEqual(self.receipts().of("started")[-1]["body"]["prior_uids"], [uid])
+    def test_it_stands_beside_the_delta_run_of_claude_code(self):
+        ours, look, delta = self.settled_by_claude()
         out = self.ok("verify").out
         self.assertIn("risk:   high", out)
-        self.assertIn(self.note("first_vote", first, ours), out)
-        self.assertIn(self.note("second_vote", second, theirs), out)
-        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta", code=64).error, "nothing_to_recheck")
+        for note in self.notes(look, delta, ours):
+            self.assertIn(note, out)
+        for review_by in (CLAUDE_REVIEW, CODEX_REVIEW):
+            self.assertEqual(self.ok(*review_by, "--delta", code=64).error, "nothing_to_recheck", "both votes are there")
+        self.commit("more", {"src/app.py": "def one():\n    return 4\n"})
+        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta", code=64).error, "nothing_to_recheck", "nor is it asked in the next round")
+        self.ok(*CLAUDE_REVIEW, "--delta")
+        self.ok("verify")
 
         # Who has said before v2 that nothing may go there has taken back this vote as well.
         self.past_consent("revoked", "codex", "openai:signed-in")
         self.assertIn("\nhold:   second_family_missing: ", self.ok("verify", code=20).out)
         self.assertEqual(self.ok(*CODEX_REVIEW, "--delta", code=78).error, "consent_revoked")
 
-    def test_beside_a_blind_run_of_claude_code(self):
-        self.fake_codex(**self.FOUND)
+    def found_by_codex(self, severity):
+        """Codex finds something, and after the fix Claude Code reads the change blindly, and says in a delta run that it is gone. Its uid."""
+        self.fake_codex(verdict="changes_requested", findings=[finding(severity=severity, file="src/app.py")])
         self.ok(*CODEX_REVIEW, code=10)
-        anchor = self.last()
+        look = self.last()
+        self.fake_codex()
         self.commit("fix", self.fix)
-        self.fake_codex()
         self.ok(*CLAUDE_REVIEW)
-        self.ok(*CODEX_REVIEW, "--delta")
-        delta = self.last()
-        out = self.ok("verify").out
-        self.assertIn(self.note("second_vote", delta, anchor), out)
-        self.assertNotIn("first_vote: ", out)
+        self.assertEqual(self.ok(*CLAUDE_REVIEW, "--delta").done["outcome"], "approved")
+        return look, look["body"]["finding_index"][0]["uid"]
 
-    def test_the_second_one_finds_it_open(self):
-        """The last word counts, so the work goes on, and both have to say so of the next state."""
-        uid = self.settled_by_claude()[0]["body"]["finding_index"][0]["uid"]
-        self.fake_codex(settled="open")
-        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta", code=10).done["outcome"], "changes_requested")
-        self.assertIn("open_blocking: %s" % uid, self.ok("verify", code=20).out)
-        self.commit("again", {"src/app.py": "def one():\n    return 4\n"})
-        self.fake_codex()
-        for review_by in (CLAUDE_REVIEW, CODEX_REVIEW):
-            self.assertEqual(self.ok(*review_by, "--delta").done["outcome"], "approved")
+    def test_claude_code_settles_what_it_has_found(self):
+        look, _ = self.found_by_codex("high")
         out = self.ok("verify").out
-        for slot in ("first_vote", "second_vote"):
-            self.assertIn("\nnote:   %s: delta run " % slot, out)
+        self.assertIn(*self.notes(look), out)
+        self.assertNotIn("first_vote: ", out, "that is an ordinary blind review")
+
+    def test_what_is_critical_it_settles_itself(self):
+        look, uid = self.found_by_codex("critical")
+        found = self.ok("verify", "--json", code=20).result()
+        self.assertEqual([hold["code"] for hold in found["holds"]], ["open_blocking"])
+        self.assertEqual([(one["action"], one["reviewer"], one["findings"]) for one in found["next_actions"]], [("run_delta", "codex", [uid])])
+        self.assertEqual(self.ok(*CODEX_REVIEW, "--delta").done["outcome"], "approved")
+        second = self.last()["body"]
+        self.assertEqual((second["family"], second["mode"], second["read_evidence"]), ("openai", "delta", "shell_heuristic"))
+        self.assertNotIn(FINAL_RULES, self.receipts().of("started")[-1]["body"]["input_sha256"], "the last word is that of Claude Code alone")
+        self.assertIn(*self.notes(look), self.ok("verify").out)
 
     def test_one_that_has_not_looked_blindly_has_nothing_to_build_on(self):
         self.fake_claude(**self.FOUND)

@@ -203,7 +203,7 @@ class ShipTests(ShipRepoCase):
             return self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file, "--json",
                                  forge_dir=fdir, extra_env={"COFLEET_FORGE": "github"})
 
-        self.assertEqual(ship().error, "review_missing", "without a second family it does for nothing")
+        self.assertEqual(ship().error, "second_family_missing", "it is the first vote, and nobody else has looked")
         host = self.vote("host", risk="high")
         ran = ship()
         self.assertEqual(ran.code, 0, str(ran))
@@ -211,14 +211,14 @@ class ShipTests(ShipRepoCase):
         blind = self.vote(risk="high")
         self.assertEqual(ship().result()["review_receipt_ids"], sorted([blind, host]), "an ordinary vote needs no help")
 
-    def test_a_delivery_names_the_delta_run_of_codex(self):
-        """Beside the delta run of Claude Code, and beside a blind one. No approval is there in the first case, and one in the second."""
+    def test_a_delivery_names_the_one_look_of_codex(self):
+        """It was at the tree before, and stands beside the delta run of Claude Code as well as beside a blind one. Neither time it is an approval of HEAD."""
         uid, broken = "f-" + "a" * 12, sup.finding(file="src/app.py")
         self.vote(risk="high", outcome="changes_requested", report=sup.report("changes_requested", [broken]),
                   finding_index=[{"uid": uid, "id": broken["id"], "blocking": True}])
-        self.vote(risk="high", codex=True)
-        head, settled = self.commit("fix", {"src/app.py": "def one():\n    return 3\n"}), sup.report(dispositions={uid: "fixed"})
-        ours, theirs = (self.vote(risk="high", mode="delta", codex=codex, report=settled) for codex in (False, True))
+        look = self.vote(risk="high", codex=True)
+        head = self.commit("fix", {"src/app.py": "def one():\n    return 3\n"})
+        delta = self.vote(risk="high", mode="delta", report=sup.report(dispositions={uid: "fixed"}))
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
 
         def ship():
@@ -227,9 +227,9 @@ class ShipTests(ShipRepoCase):
 
         ran = ship()
         self.assertEqual(ran.code, 0, str(ran))
-        self.assertEqual((ran.result()["effective_risk"], ran.result()["review_receipt_ids"]), ("high", sorted([ours, theirs])))
+        self.assertEqual((ran.result()["effective_risk"], ran.result()["review_receipt_ids"]), ("high", sorted([delta, look])))
         blind = self.vote(risk="high")
-        self.assertEqual(ship().result()["review_receipt_ids"], sorted([blind, theirs]))
+        self.assertEqual(ship().result()["review_receipt_ids"], sorted([blind, look]))
 
     def test_a_routine_delivery_names_the_sole_delta_run(self):
         """A small routine fix approved by a single non-author delta produces (vote, None) without crashing evidence collection."""

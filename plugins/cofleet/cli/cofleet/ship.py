@@ -203,8 +203,8 @@ def _check_merge_clean(repo: gitio.Repo, target_tip: str, head_sha: str) -> None
 def _evidence_ids(situation: policy.Situation, risk: str) -> tuple:
     line = policy.Lineage(situation)
     first, second = line.votes(risk)
-    # A delta run is no approval of its own: it counts together with the very vote beside it, and with no other one.
-    stands_on = [first, second] if any(vote and vote["body"]["mode"] == "delta" for vote in (first, second)) else line.approvals()
+    # Neither a delta run nor a look at another tree is among the approvals of this one, and all the same the delivery stands on it.
+    stands_on = [first, second] if any(vote and vote not in line.approvals() for vote in (first, second)) else line.approvals()
     reviews = sorted({r["id"] for r in stands_on if r})
     waivers = sorted(w["id"] for w in line.waivers if line.same_tree(w))
     return reviews, waivers
