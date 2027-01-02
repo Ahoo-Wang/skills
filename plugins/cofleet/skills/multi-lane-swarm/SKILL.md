@@ -1,8 +1,8 @@
 ---
 name: multi-lane-swarm
 description: >-
-  Coordinate multiple parallel PR lanes in Antigravity /swarm with native cofleet gates, air-gapped blind critics,
-  and ground-truth status recovery. Use for multi-PR /swarm campaigns, backlog clearing, stacked PRs, hotspot
+  Coordinate multiple parallel PR lanes in Antigravity /swarm with cofleet reviews, air-gapped blind critics, and
+  ground-truth status recovery. Use for multi-PR /swarm campaigns, backlog clearing, stacked PRs, hotspot
   partitioning, run-lease monitoring, and cross-swarm signals. Not for single-PR design or implementation (use
   architect-implement), blind code review (use cross-review), or pushing and opening a single PR (use ship-pr).
 ---
@@ -23,35 +23,31 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py status --json
 ```
 
 Each worktree has `next_actions`, a **list**: start independent non-optional items together when `doctor --live` shows
-quota headroom (for **reviews only**, bounded by remaining `run_cap`; `gate` uses no `run_cap` and serializes via OS `flock`
-slots), never beside `fix_findings`, `fix_gate` or `resolve_conflict` (each makes another tree). A lane reads the same list
-from `cofleet.py verify --json` (`command` follows `cofleet.py`). When `run_cap` cannot fit all reviews, finish any `host`
-export first (no CLI slot), start what fits, and ask again.
+quota headroom, bounded by the remaining `run_cap`, never beside `fix_findings` (it makes another tree). A lane reads the
+same list from `cofleet.py verify --json` (`command` follows `cofleet.py`). When `run_cap` cannot fit all reviews, finish any
+`host` export first (no CLI slot), start what fits, and ask again.
 
 | `action` | Who does what |
 |---|---|
-| `run_review`, `run_delta`, `run_gate` | The lane runs them side by side on one frozen commit. `reviewer: host` goes [off-board](#5-critic-disputes-and-waivers). |
+| `run_review`, `run_delta` | The lane runs them side by side on one frozen commit. `reviewer: host` goes [off-board](#5-critic-disputes-and-waivers). |
 | `wait_active_run` | Nobody starts another one. Wait for the DONE line, or import the report of the critic. |
-| `fix_findings` | The lane mends all of them in one commit, once every run on this commit has ended. While it mends it runs only the fast tests of what it touches; the full `gate` is for the final tree. |
-| `fix_gate` | A gate failed on this very tree. Once every run on it has ended, the lane mends the cause in a new commit, and only then runs the gate again. |
-| `resolve_conflict` | A gate could not merge the change with its target. Once every run on this commit has ended, the lane rebases onto the target or merges it. |
+| `fix_findings` | The lane mends all of them in one commit, once every run on this commit has ended. While it mends it runs only the fast tests of what it touches; the whole suite is for the final tree. |
 | `run_dispute_round` | The lane [disputes](#5-critic-disputes-and-waivers) on the same tree. With `early_stop` this comes before any patch. |
 | `stop_the_line_rework` | The lane stops patching and runs `architect --mode rework`. |
 | `run_architect` | A design is missing that the target wants. |
 | `check_base_ref` | The lane goes to another branch than it was asked about: repeat the call with the `--base` that is named. |
-| `resolve_main_broken` | Only a repair whose `gate --merged` passes may go. All others wait. |
 | `inspect_worktree` | Nobody knows its state, it is dirty, or a run crashed there. Look before anything else. |
 | `inspect_coverage_gap`, `inspect_corrupt_receipt` | Look at what is named, and tell the user. |
 | `escalate_human` | One [`DECISION`](../architect-implement/SKILL.md#when-to-ask-the-user) to the user, once. |
-| `ready_to_ship` | Ask for the `ship` slot. `verify` with exit 0 releases a change, and nothing else does. |
+| `ready_to_ship` | The reviews are complete; that says nothing of tests. Once the lane has run those of the final tree, it asks for the `ship` slot. Nothing but `verify` with exit 0 releases a change. |
 
 **Who works.** Claude Opus 5.6 at `xhigh` designs, implements what is complex, and reviews. Codex `gpt-6.3-astra` at `xhigh` reviews
 where `next_actions` names it: as the second family on `high` risk, or as the lone vote for Claude's code. Gemini workers run the
-failing test first, quick consumer sweeps, builds, gates, `ship`, CI and `retro`, and take docs, pure tests and single-file edits of up to 10 lines.
+failing test first, quick consumer sweeps, builds, tests, `ship`, CI and `retro`, and take docs, pure tests and single-file edits of up to 10 lines.
 
 ## 2. Topology and lane briefs
 
-Assign **one worker per PR end-to-end** (branch, worktree, design/implement, gates, review, `ship`, CI triage until
+Assign **one worker per PR end-to-end** (branch, worktree, design/implement, tests, review, `ship`, CI triage until
 `merged`). Split vertically by PR — never by phase ("code", "test", "review").
 
 - **Stage A before Stage B:** settle open boundaries with Opus via `cofleet.py architect --mode align` (`--resume <session_id>`,
@@ -60,7 +56,7 @@ Assign **one worker per PR end-to-end** (branch, worktree, design/implement, gat
 - **Split first (`>= 2` lanes or cross-module work):** run `cofleet.py architect --mode upfront` once to emit a frozen table of
   lanes (write-sets, hotspots, contracts, stacking). Re-split only when hotspots collide.
 - **Converge before you build on an audit:** a lane whose scope rests on an audit claim that no `cofleet.py architect --mode converge`
-  run has settled gets no edits, no `implement` and no `gate` slot, while claim checks and independent lanes go on
+  run has settled gets no edits and no `implement`, while claim checks and independent lanes go on
   ([rules](../architect-implement/SKILL.md#converge-several-reports---mode-converge)).
 
 **Standard lane brief (required — fresh `/swarm` workers load no plugins or MCP servers):**
@@ -68,9 +64,9 @@ Assign **one worker per PR end-to-end** (branch, worktree, design/implement, gat
 ```text
 Lane: <PR/task> | Base: <base-ref> | Own: <allowed_paths> | Forbidden: <hotspots>
 CLI:  python3 -B -I /abs/path/to/cofleet/cli/cofleet.py
-Loop: Pass `--base <base-ref>` to `verify --json` (`next_actions`), `review`, `gate`, `ship`. Run targeted tests while mending; run required repo gates (if any) on the final commit.
+Loop: Pass `--base <base-ref>` on every call of `verify --json` (`next_actions`), `review`, `ship`. Run targeted tests while mending; run the repo's build and full tests on the final commit yourself: `verify` exit 0 means reviewed, not tested.
 Escalate: @coordinator for `blind-critic`, `waive`, `ship` slot, Round 2 check-in, or blockers (switch `--base` only when coordinator confirms parent merged).
-Rules: Never `git stash`, never run `waive` yourself, commit WIP on your branch, freeze worktree during `implement`/`gate`.
+Rules: Never `git stash`, never run `waive` yourself, commit WIP on your branch, freeze worktree during `implement` and test runs.
 Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
 ```
 
@@ -78,16 +74,16 @@ Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
 |---|---|---|
 | **Disjoint wave** | Multiple PRs with disjoint `allowed_paths` | One lane each, all cut from `origin/<base>` in parallel. |
 | **Stacked PRs** | PR B depends on PR A's unmerged contract/SPI | Start B from A's branch once A's contract compiles. Work with `--base <branch-of-A>` until A merges, then `git rebase --onto origin/<base> <old-tip-of-A> <B>`, one full verification without that `--base`, and `ship`. |
-| **Local integration branch** | Lanes that only make sense together | Lanes are cut from it and reviewed with `--base <integration-branch>`. Merge finished lanes into it with a merge commit, then review, gate and `ship` the whole onto `origin/<base>`. |
+| **Local integration branch** | Lanes that only make sense together | Lanes are cut from it and reviewed with `--base <integration-branch>`. Merge finished lanes into it with a merge commit, then review, test and `ship` the whole onto `origin/<base>`. |
 
 - **`--base` on every call of such a lane,** or it answers for the findings and runs of what it stands on. `status` infers the
   base from each branch's last receipt (`inferred_base`); `status --base <ref>` measures all against one.
 - **What a merged lane has settled is over:** its rounds do not count for the `rework_cap` of the integration branch. An open
   finding still holds it.
-- **Never rebase merely because `origin/<base>` moved:** `git fetch origin`, then run `cofleet.py gate` (tests the merge in a
-  temporary clone when the base moved).
+- **Never rebase merely because `origin/<base>` moved:** `git fetch origin` and `cofleet.py ship --plan` say whether the change
+  still merges, and the CI of the PR tests the merge. Rebase on a conflict, or when the base requires an up-to-date branch.
 - **`workspace: "share"` always** (never `workspace: "branch"` for delivery), so linked worktrees share git common state
-  and repo identity. Never `git stash`, and freeze `$WT` while `implement` or a `gate` on `HEAD` runs.
+  and repo identity. Never `git stash`, and freeze `$WT` while `implement` or a test run goes on.
 
 ## 3. Pre-dispatch claim check and hotspot buckets
 
@@ -102,24 +98,22 @@ Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
    uncompromised and `doctor --live` shows headroom (no window `>= 80%` used, quota for all planned lanes). Serialize on
    hotspot overlap, unfrozen design spikes, or low quota (if quota fits only one lane, finish it to `shipped` instead of
    leaving half-finished branches).
-5. **Auto-discovered gates are advisory:** where the base declares no `.cofleet.json`, discovered `auto` gates never hold
-   `verify`/`ship` (no waiver needed); run targeted module tests (or explicit `gate --id <name>`) and let CI enforce the full
-   suite. Propose a minimal [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates) once, and only when
-   the user asks for hard local gates. Nothing else has to be set up.
+5. **CI holds the tests:** `cofleet.py` runs none. Look once whether the base branch requires checks; when it does not, tell the
+   user that a red PR could be merged, and propose the protection to them. Nothing else has to be set up.
 
 ## 4. Leases, channels, and resource caps
 
-- **Post a `[run]` lease** (unaddressed, no `@`) and set `NotificationTimeoutSeconds` to the same span before every `gate`
-  (renewing while `waiting for a gate slot` is printed, since queued gates are not yet in `live.runs`) and any long non-CLI
-  wait (CI, manual builds): `[run] <what> until <ISO-time>` (50m `review`/`architect`, 65m `implement`, gate timeout + 5m `gate`).
+- **Post a `[run]` lease** (unaddressed, no `@`) and set `NotificationTimeoutSeconds` to the same span before any long wait,
+  above all one that `live.runs` does not show (builds, tests, CI): `[run] <what> until <ISO-time>` (50m `review`/`architect`,
+  65m `implement`, the usual span + 5m for builds and tests).
 - **Put these two sentences word for word into the brief of every `monitor`:**
-  > Before posting `[stall]`, run `cofleet.py dashboard --json` and check `live.runs`: any lane with a `live.runs` entry in state `running`, `quiet`, `finishing`, or `waiting` — or an unexpired `[run] <what> until <ISO-time>` lease (required for gates waiting for a slot and non-CLI waits) — is `working` under every rule, "Going dormant" included, so do not ping, flag, or replace it. When a lane shows `crashed` or `stalled` in `live.runs`, or has no active run and an unclosed `[run]` lease expired without a result or renewal, post `[stall] <lane> <what>` at once.
+  > Before posting `[stall]`, run `cofleet.py dashboard --json` and check `live.runs`: any lane with a `live.runs` entry in state `running`, `quiet`, `finishing`, or `waiting` — or an unexpired `[run] <what> until <ISO-time>` lease (required for non-CLI waits) — is `working` under every rule, "Going dormant" included, so do not ping, flag, or replace it. When a lane shows `crashed` or `stalled` in `live.runs`, or has no active run and an unclosed `[run]` lease expired without a result or renewal, post `[stall] <lane> <what>` at once.
 - **Channels:** where the runtime has `#channels`, an area that several workers share gets one of its own, and its chatter stays
   there. `#main` is quiet: the 3 signals of [section 6](#6-cross-swarm-protocol-exactly-3-signals), the `ship` slot, `[stall]`.
-- **Host concurrency & finish bar:** `cofleet.py gate` serializes heavy builds automatically via host-wide OS `flock` slots
-  (`gate.max_concurrent`, default `3`). Model runs scale by quota headroom (`doctor --live`, `< 80%` window rule; pause on
-  `rate_limited`). Never run `./gradlew --stop` while sibling lanes share the host. A lane is finished only when `verify`
-  exits `0` — never trade required review or gate checks for speed.
+- **Host concurrency & finish bar:** nothing serializes heavy builds, so let at most 3 lanes build or test at once, by their
+  `[run]` leases. Model runs scale by quota headroom (`doctor --live`, `< 80%` window rule; pause on `rate_limited`). Never run
+  `./gradlew --stop` while sibling lanes share the host. A lane is finished only when `verify` exits `0` and its tests
+  passed — never trade a required review or a test for speed.
 - **Serial `ship` per base:** serialize only `cofleet.py ship` per target branch to avoid `base_moved`. `cofleet.py ship --plan`
   only previews, and needs no slot. Release the slot as soon as `shipped` is posted (do not wait for merge).
 - **Overlap with an open PR:** `ship` warns and names the PRs and files. Narrow, stack, or queue first. On high risk it also
@@ -160,7 +154,7 @@ Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
 |---|---|
 | `CONTRACT-CHANGED <sha> <modules>` | A shared contract/SPI moved; downstream stacked lanes must rebase. |
 | `RUNWAY <pr> on\|off <overlapping-files>` | Clear-the-Runway pause for a large multi-module PR. |
-| `MAIN-BROKEN <sha> <symptom> <owner>` | Stop retrying CI blindly; arm with `cofleet.py main-broken arm --reason "<symptom>"`, land the repair once its `cofleet.py gate --merged` passes (no waiver needed), then `cofleet.py main-broken clear --reason "<fix>"`. |
+| `MAIN-BROKEN <sha> <symptom> <owner>` | The target itself is red. Stop retrying CI blindly: the owner lands one repair, and every other lane holds its `ship` until the owner posts that the CI of the target is green again. No command does this ([steps](../ship-pr/references/ci-triage.md#when-the-target-itself-is-broken)). |
 
 If a sibling coordinator reports overlap with an active unpushed branch, halt that branch immediately (keep WIP
 committed locally, do not push), align ownership, and pivot the lane to a disjoint slice.

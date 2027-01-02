@@ -215,5 +215,12 @@
     "change": "owner",
     "why": "Replace the post-hoc JSONL read, glob, and spilled tool-results regex auditor with Claude Code's native --restricted confinement across all Claude modes (design a-a874ccdf25a9b745): remove obsolete leading-slash glob restrictions and spilled tool-results instructions from prompts/review.md, prompts/delta.md, and prompts/dispute.md, and update references/backends.md to reflect in-turn --restricted enforcement and the remaining isolation_violation conditions. Rules removed on purpose: warning reviewers against leading-slash glob patterns and restricting spilled tool-results reads to post-hoc path checks.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/100"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "e40e1881fc49",
+    "change": "owner",
+    "why": "Atomically remove local shadow-CI gate and main-broken holds, CLI commands, and waivers from cross-review/SKILL.md, references/workflow.md, references/high-risk.md, references/backends.md, and prompts/delta.md (PR 2 of 2, design a-c34a83416f2bcf7b): slim workflow.md to repository rules (high_risk_paths, require_architect_for) and side-by-side reviews, explicitly state that verify exit 0 means reviews are complete rather than tests executed, note that legacy gates blocks and user gate config pass validation and do nothing, and keep --base on every call. Rules removed on purpose: cofleet.py gate, main-broken CLI holds, gates_missing and main_broken policy holds, and waive --gate.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/103"
   }
 ]

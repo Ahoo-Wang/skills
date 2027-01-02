@@ -18,16 +18,16 @@ const FIRST_LINE = "import sys; sys.dont_write_bytecode = True";
 
 /** A module may import only from a lower layer, and none may outgrow its ceiling. */
 const MODULES = {
-  "base.py": [0, 172], "risk.py": [0, 217],
+  "base.py": [0, 169], "risk.py": [0, 217],
   "schema.py": [1, 150], "proc.py": [1, 310],
-  "gitio.py": [2, 477], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 599], "backends/__init__.py": [2, 135],
-  "view.py": [3, 530], "policy.py": [3, 1283], "repos.py": [3, 135], "backends/claude.py": [3, 436], "backends/codex_app_server.py": [3, 700],
+  "gitio.py": [2, 441], "leak.py": [2, 330], "config.py": [2, 174], "receipts.py": [2, 599], "backends/__init__.py": [2, 135],
+  "view.py": [3, 530], "policy.py": [3, 1011], "backends/claude.py": [3, 436], "backends/codex_app_server.py": [3, 700],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 581], "runs.py": [3, 190],
-  "align.py": [4, 257],"gate.py": [4, 395], "waive.py": [4, 222], "review.py": [4, 722], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 990],
-  "ship.py": [5, 570], "retro.py": [5, 719], "status.py": [5, 360],
-  "dashboard.py": [6, 343],
+  "align.py": [4, 257], "waive.py": [4, 206], "review.py": [4, 685], "doctor.py": [4, 228], "outcome.py": [4, 278], "work.py": [4, 990],
+  "ship.py": [5, 566], "retro.py": [5, 719], "status.py": [5, 348],
+  "dashboard.py": [6, 337],
   "ship_cli.py": [7, 194],
-  "cli.py": [8, 366], "mcp_app.py": [8, 360],
+  "cli.py": [8, 330], "mcp_app.py": [8, 360],
 };
 const MAX_COMPLEXITY = 15;
 
@@ -244,36 +244,26 @@ describe("cofleet: its files", () => {
     }
   });
 
-  test("the gates of this repository partition `npm test` cleanly by impact scope", () => {
-    const [{ gates, high_risk_paths: highRisk }, { scripts }] = [".cofleet.json", "package.json"].map((name) => JSON.parse(fs.readFileSync(path.join(ROOT, name), "utf8")));
-    assert.match(scripts.test, /^node --test 'scripts\/test\/\*\.test\.mjs' && node scripts\/skills\.mjs check$/);
-    assert.deepEqual(Object.keys(gates).sort(), ["ahoo-claude-swarm", "cofleet", "core"]);
-    assert.equal(gates.core.paths, undefined, "core runs on every change so high-risk diffs never lack a matching gate");
-    assert.deepEqual(highRisk, [
+  test("this repository declares what is of high risk, and leaves the tests to CI, which runs all of them", () => {
+    const at = (name) => fs.readFileSync(path.join(ROOT, name), "utf8");
+    const declared = JSON.parse(at(".cofleet.json"));
+    assert.deepEqual(Object.keys(declared), ["schema_version", "high_risk_paths"], "no gates: nothing would run them");
+    assert.deepEqual(declared.high_risk_paths, [
       "AGENTS.md", "scripts/AGENTS.md", "repos.json", "plugins/cofleet/**",
       "plugins/ahoo-claude-swarm/**", "plugins/ahoo-agent-skills/**", "scripts/*.mjs", "scripts/lib/**", "scripts/CLAUDE.md", "schemas/**", ".github/**",
     ], "what ships and what agents are told is of high risk, and a change of the tests alone is routine");
+    assert.match(JSON.parse(at("package.json")).scripts.test, /^node --test 'scripts\/test\/\*\.test\.mjs' && node scripts\/skills\.mjs check$/);
 
-    const expectedCoreCmd = "set --; for f in scripts/test/*.test.mjs; do case \"$f\" in scripts/test/cofleet.test.mjs|scripts/test/claude-swarm*.test.mjs) ;; *) set -- \"$@\" \"$f\" ;; esac; done; node --test --test-concurrency=4 \"$@\" && node scripts/skills.mjs check && python3 -B -I -m unittest discover -s scripts/test/cofleet -p test_leak.py";
-    assert.deepEqual(gates.core, { argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", expectedCoreCmd], timeout_sec: 300 });
-    assert.deepEqual(gates["cofleet"], {
-      argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "node", "--test", "scripts/test/cofleet.test.mjs"],
-      paths: ["plugins/cofleet/**", "scripts/test/cofleet.test.mjs", "scripts/test/cofleet/**", ".cofleet.json", "package.json", "scripts/AGENTS.md"],
-      timeout_sec: 900,
-    });
-    assert.deepEqual(gates["ahoo-claude-swarm"], {
-      argv: ["env", "GIT_CONFIG_GLOBAL=/dev/null", "sh", "-c", "node --test --test-concurrency=4 'scripts/test/claude-swarm*.test.mjs'"],
-      paths: ["plugins/ahoo-claude-swarm/**", "scripts/test/claude-swarm*", "scripts/test/lib/**", ".cofleet.json", "package.json"],
-      timeout_sec: 1200,
-    });
-
-    // Verify all test files on disk partition cleanly into the three exact selectors.
-    const allTests = fs.readdirSync(HERE).filter((name) => name.endsWith(".test.mjs")).map((name) => `scripts/test/${name}`).sort();
-    const ahooSelected = allTests.filter((p) => p === "scripts/test/cofleet.test.mjs");
-    const claudeSelected = allTests.filter((p) => /^scripts\/test\/claude-swarm[^/]*\.test\.mjs$/.test(p));
-    const coreSelected = allTests.filter((p) => !ahooSelected.includes(p) && !claudeSelected.includes(p));
-    assert.ok(ahooSelected.length === 1 && claudeSelected.length > 0 && coreSelected.length > 0);
-    assert.deepEqual([...coreSelected, ...ahooSelected, ...claudeSelected].sort(), allTests);
+    const ci = at(".github/workflows/ci.yml");
+    const [, shards, validate] = ci.match(/\n {2}test:\n([^]*?)\n {2}validate:\n([^]*)$/);
+    const numbers = shards.match(/\n {8}shard: \[([\d, ]+)\]\n/)[1].split(",").map(Number);
+    assert.deepEqual(numbers, numbers.map((_, index) => index + 1), "no shard is left out");
+    assert.ok(shards.includes(`\n        run: node --test --test-shard=\${{ matrix.shard }}/${numbers.length} 'scripts/test/*.test.mjs'\n`), shards);
+    assert.match(validate, /\n {8}run: node scripts\/skills\.mjs check\n/);
+    // GitHub takes a skipped job for a passed one, so the one that has to pass runs in any case, and looks at the shards itself.
+    assert.match(validate, /\n {4}needs: test\n {4}if: \$\{\{ !cancelled\(\) \}\}\n/);
+    assert.match(validate, /\n {8}if: needs\.test\.result != 'success'\n {8}run: exit 1\n/);
+    assert.doesNotMatch(ci, /continue-on-error/);
   });
 
   test("the skill for many lanes stays small, and names nothing of the plugin before this one", () => {
@@ -409,7 +399,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
   });
   const board = (more) => ({
     schema: "cofleet/dashboard-v1", generated_ns: 1e18, redacted: false, repo_id: REPO, target: { ref: "refs/remotes/origin/main", tip: "f00" },
-    lanes: [lane("a"), lane("b")], unscanned_branches: 0, live: { runs: [] }, main_broken: [], unmerged_shipped: [], overlaps: [], uncompared: [], corrupt_receipts: [],
+    lanes: [lane("a"), lane("b")], unscanned_branches: 0, live: { runs: [] }, unmerged_shipped: [], overlaps: [], uncompared: [], corrupt_receipts: [],
     delivery: { shipped_prs: 5, merged_prs: 4, first_push_green_rate: 0.29 }, health: { anomalies: [], corrupt_receipts: 0, is_lower_bound: false },
     spend: { total_usd: 4, estimated_partial_usd: 0.5, uncosted_runs: 1, lost_runs: 2, is_lower_bound: true }, decisions: [], ...more,
   });
@@ -454,7 +444,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("the page is one file that loads nothing, and no text in it becomes markup", () => {
     const page = read("cli/ui/dashboard.html");
-    assert.ok(linesOf(page) <= 745, `${linesOf(page)} lines`);
+    assert.ok(linesOf(page) <= 742, `${linesOf(page)} lines`);
     for (const banned of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "http://", "https://"]) {
       assert.ok(!page.includes(banned), banned);
     }
@@ -554,6 +544,15 @@ describe("cofleet: its dashboard in Antigravity", () => {
     assert.match(now, /Warnings critical cleanup_unconfirmed=1 in safety window warning timeout_rate 10\.0% exceeds 5% \(1\/10; review=1\)$/);
   });
 
+  test("what only an older server tells of is shown in plain words", async () => {
+    const mark = { target_ref: "refs/remotes/origin/main", reason: "red" };
+    const page = await openWith(answer({
+      main_broken: [mark], lanes: [lane("a", { stage: "gates", next_actions: [{ action: "run_gate", gates: ["unit"] }] })],
+      decisions: [{ priority: 2, kind: "main_broken", lane_id: null, text: "origin/main is marked as broken: red", waive: null }],
+    }));
+    assert.match(page.text(), /Decisions 1 main broken origin\/main is marked as broken: red Lanes 1 feat\/a Pin gates routine risk .* run gate /);
+  });
+
   test("an error is told, and can be tried again", async () => {
     const page = await openWith(failure, { input: { cwd: "/w/a" } });
     assert.match(page.text(), /usage \/w\/a is in no worktree Retry$/);
@@ -574,7 +573,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
     const KEY = "sheet:wt:a:coverage_gap", SENT = "Sent to conversation — awaiting hook confirmation & receipt";
     const REASON = "it's the logo,\n  and I looked at it", CALL = `cofleet.py waive --expect-head ${SHA} --hold`;
     const GAPS = {
-      hold: "coverage_gap", head_sha: SHA, finding_uids: [], gate_ids: [], review_ids: [ONE, TWO],
+      hold: "coverage_gap", head_sha: SHA, finding_uids: [], review_ids: [ONE, TWO],
       review_gaps: [{ review_id: ONE, gaps: ["the build", "logo.png (binary)"] }, { review_id: TWO, gaps: ["the build"] }],
     };
     const asked = (waive, more) => ({
@@ -628,10 +627,10 @@ describe("cofleet: its dashboard in Antigravity", () => {
       const none = { ...GAPS, review_ids: [], review_gaps: [] };
       const finding = { uid: "f-1", severity: "high", file: "src/a.py", line: 3, title: "It breaks", family: "claude" };
       for (const [waive, seen, flags] of [
-        [{ ...none, hold: "gates_missing", gate_ids: ["*"] }, /Gates \* \(no gate is for this change\)/, "gates_missing --gate '*'"],
-        [{ ...none, hold: "gates_missing", gate_ids: ["lint", "unit"] }, /Gates lint unit /, "gates_missing --gate lint --gate unit"],
         [{ ...none, hold: "open_blocking", finding_uids: ["f-1", "f-2"] }, /Findings f-1 It breaks f-2 /, "open_blocking --finding f-1 --finding f-2"],
         [{ ...none, hold: "rework_cap" }, /Hold rework_cap Commit c0ffee111111 Your reason/, "rework_cap"],
+        // The server still sends this one, for a page that was opened before an update.
+        [{ ...none, hold: "review_missing", gate_ids: [] }, /Hold review_missing Commit c0ffee111111 Your reason/, "review_missing"],
       ]) {
         const page = await openWith(answer(asked(waive, { lanes: [lane("a", { findings: [finding] })] })), talking), key = `sheet:wt:a:${waive.hold}`;
         await page.press(key);

@@ -113,10 +113,9 @@ const PROTOCOL = "2026-01-26";
 const POLL_MS = 5000, FALLBACK_MS = 120000, TIMEOUT_MS = 180000, MAX_IN_FLIGHT = 2;
 const MIN_REASON = 10; // characters, as in waive.py
 const DECISIONS = new Map([
-  ["corrupt_receipt", ["Unreadable receipts", "danger"]], ["main_broken", ["Target broken", "danger"]],
-  ["crashed_run", ["Crashed run", "danger"]], ["escalate_human", ["Needs your decision", "warning"]],
-  ["stalled_run", ["Stalled run", "warning"]], ["unknown_lane", ["Lane not examined", "warning"]],
-  ["coverage_gap", ["Coverage gap", "warning"]], ["ready_to_ship", ["Ready to ship", "success"]],
+  ["corrupt_receipt", ["Unreadable receipts", "danger"]], ["crashed_run", ["Crashed run", "danger"]],
+  ["escalate_human", ["Needs your decision", "warning"]], ["stalled_run", ["Stalled run", "warning"]],
+  ["unknown_lane", ["Lane not examined", "warning"]], ["coverage_gap", ["Coverage gap", "warning"]], ["ready_to_ship", ["Ready to ship", "success"]],
 ]);
 const TONES = new Map(Object.entries({
   blocked: "danger", crashed: "danger", rework: "warning", unknown: "warning", running: "info", ready: "success", shipped: "success",
@@ -515,7 +514,7 @@ function sheetOf(decision) {
 
 /** What goes into the conversation. The commit says what it is about: the name of a branch or a worktree is the word of others, and an agent reads this. */
 function waiverText({ waive }, lane, reason) {
-  const named = [["--finding", waive.finding_uids], ["--gate", waive.gate_ids], ["--review", waive.review_ids]]
+  const named = [["--finding", waive.finding_uids], ["--review", waive.review_ids]]
     .flatMap(([flag, names]) => names.map((name) => `${flag} ${quoted(name)}`));
   const isElsewhere = state.where.base || state.args.base || (lane && lane.inferred_base);
   return [
@@ -549,7 +548,6 @@ function waiverFacts({ waive }, lane) {
   const rows = [
     ["Hold", el("code", "", waive.hold)], ["Commit", commit],
     waive.finding_uids.length > 0 && ["Findings", list("lines", waive.finding_uids.map((uid) => coded(uid, titles.get(uid))))],
-    waive.gate_ids.length > 0 && ["Gates", list("lines", waive.gate_ids.map((id) => coded(id, id === "*" && "(no gate is for this change)")))],
     ...waive.review_gaps.map(({ review_id, gaps }) => ["Not reviewed", el("div", "approval", [
       el("code", "", review_id), list("gaps", gaps.map((gap) => el("li", "", gap))),
     ])]),
@@ -603,8 +601,7 @@ function decisionSheet(decision, lane) {
   const toggle = button(key, sheet.isOpen ? "Close" : "Review & Waive", () => { sheet.isOpen = !sheet.isOpen; paint(); },
     `${sheet.isOpen ? "Close" : "Review & Waive"}: ${about}`);
   toggle.setAttribute("aria-expanded", String(sheet.isOpen));
-  // Nobody can decide on gaps that they do not see, and the mark of a gate is not its name.
-  const isHidden = dash.redacted && (waive.review_gaps.length > 0 || waive.gate_ids.some((id) => id !== "*"));
+  const isHidden = dash.redacted && waive.review_gaps.length > 0; // nobody can decide on gaps that they do not see
   const form = isHidden ? [el("p", "warning", "Names and texts are hidden here. Open the dashboard without redact to decide.")]
     : sheet.isOpen ? waiverForm(decision, lane, sheet) : [];
   return [el("div", "row act", [toggle]), sheet.isOpen && el("div", "sheet", [waiverFacts(decision, lane), ...form])];

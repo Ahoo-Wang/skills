@@ -250,7 +250,7 @@ class Decisions(Board):
 
         ready = {"action": "ready_to_ship"}
         payload = {
-            "corrupt_receipts": ["a"], "main_broken": [{"target_ref": MAIN, "reason": sup.REASON}],
+            "corrupt_receipts": ["a"],
             "live": {"runs": [{"run_id": "s-1", "kind": "review", "state": "stalled", "quiet_sec": 1200}, {"run_id": "s-2", "kind": "review", "state": "quiet", "quiet_sec": 300}]},
             "lanes": [
                 lane("one", ready), lane("two", {"action": "inspect_coverage_gap", "why": "of x"}, {"action": "run_review", "reviewer": "host"}), lane("three", error="internal"),
@@ -261,27 +261,22 @@ class Decisions(Board):
         }
         found = dashboard._decisions(payload, [{"run_id": "i-1", "worktree_id": "ab"}])
         self.assertEqual([(one["kind"], one["lane_id"]) for one in found], [
-            ("corrupt_receipt", None), ("main_broken", None), ("crashed_run", "wt:ab"), ("escalate_human", "four"), ("stalled_run", None), ("unknown_lane", "three"),
+            ("corrupt_receipt", None), ("crashed_run", "wt:ab"), ("escalate_human", "four"), ("stalled_run", None), ("unknown_lane", "three"),
             ("coverage_gap", "two"), ("ready_to_ship", "one"), ("ready_to_ship", "seven")])
-        self.assertEqual([one["priority"] for one in found], [1, 2, 3, 4, 5, 6, 7, 8, 8])
-        self.assertEqual((found[3]["reason"], found[3]["text"], found[6]["text"]), ("rework_cap", "think", "of x"))
-        self.assertIn("20 minutes", found[4]["text"])
-        self.assertEqual([one["waive"] for one in found], [None] * 9, "without a verdict nobody knows what could be let go")
+        self.assertEqual([one["priority"] for one in found], [1, 2, 3, 4, 5, 6, 7, 7])
+        self.assertEqual((found[2]["reason"], found[2]["text"], found[5]["text"]), ("rework_cap", "think", "of x"))
+        self.assertIn("20 minutes", found[3]["text"])
+        self.assertEqual([one["waive"] for one in found], [None] * 8, "without a verdict nobody knows what could be let go")
 
     def test_they_come_from_what_is_there(self):
         place = self.worktree("feat/y")
         self.review(place)
         self.crash(self.repo)
-        self.ok("main-broken", "arm", "--reason", sup.REASON)
-        found = self.board()
-        self.assertEqual(self.kinds(found), ["main_broken", "crashed_run"], "nothing goes out while the target is broken")
-        self.assertEqual(found["decisions"][1]["lane_id"], self.lanes(found)["feat/x"]["lane_id"])
-        self.assertNotIn("--recover-crashed", found["decisions"][1]["text"])
-        self.assertEqual(self.lanes(found)["feat/x"]["stage"], "crashed")
-        self.assertEqual([one["waive"] for one in found["decisions"]], [None, None])
-        self.ok("main-broken", "clear", "--reason", sup.REASON)
         found = self.board()
         self.assertEqual(self.kinds(found), ["crashed_run", "ready_to_ship"])
+        self.assertEqual(found["decisions"][0]["lane_id"], self.lanes(found)["feat/x"]["lane_id"])
+        self.assertNotIn("--recover-crashed", found["decisions"][0]["text"])
+        self.assertEqual(self.lanes(found)["feat/x"]["stage"], "crashed")
         self.assertEqual([one["waive"] for one in found["decisions"]], [None, None])
         self.spoil()
         found = self.board()
@@ -350,7 +345,7 @@ class Waivable(Board):
             ({"reason": "dispute_impasse", "findings": uids[1:]}, self.offer("open_blocking", finding_uids=uids[1:])),
             ({"reason": "open_blocking"}, self.offer("open_blocking", finding_uids=sorted(uids))),
             ({"reason": "independent_reviewer_unavailable"}, self.offer("review_missing")),
-            ({"reason": "no_base_gates"}, None), ({"reason": "rework_cap"}, None), ({"reason": "active_review_in_flight"}, None), ({}, None),
+            ({"reason": "gates_missing"}, None), ({"reason": "rework_cap"}, None), ({"reason": "active_review_in_flight"}, None), ({}, None),
         ):
             for redact in (False, True):
                 self.assertEqual(dashboard._offer(dict(step, action="escalate_human"), fact, redact), expected, step)
@@ -364,12 +359,6 @@ class Waivable(Board):
         for gap in ("the build", "the schema"):
             self.assertIn(gap, json.dumps(self.board()), "or the test says nothing")
             self.assertNotIn(gap, json.dumps(found))
-
-    def test_the_name_of_a_gate_is_hidden(self):
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"secret-gate": {"argv": ["true"]}}})})
-        fact, step = self.survey()[1][self.repo, "feat/x"], {"action": "escalate_human", "reason": "gates_missing"}
-        self.assertEqual(dashboard._offer(step, fact, False), self.offer("gates_missing", gate_ids=["secret-gate"]))
-        self.assertEqual(dashboard._offer(step, fact, True), self.offer("gates_missing", gate_ids=["gate:" + base.sha256(b"secret-gate")[:12]]))
 
 
 class Sums(Board):
@@ -438,7 +427,6 @@ class Redacted(Board):
         self.ship()
         self.crash(place)
         self.gate("secret-gate", "feat/x")
-        self.ok("main-broken", "arm", "--reason", sup.REASON)
         return place
 
     def test_no_name_gets_out(self):
@@ -446,7 +434,7 @@ class Redacted(Board):
         plain, found = (self.ok("dashboard", "--json", *args).result() for args in ((), ("--redact",)))
         told = json.dumps(found) + self.ok("dashboard", "--redact").out + json.dumps(dashboard.live(self.store, redact=True))
         told += dashboard.render(dashboard.live(self.store, redact=True))
-        for name in (self.tmp, sup.REPO_ID, "feat/", "secret", "src/app.py", "team/app", "example.com", sup.REASON, "It breaks"):
+        for name in (self.tmp, sup.REPO_ID, "feat/", "secret", "src/app.py", "team/app", "example.com", "It breaks"):
             self.assertIn(name, json.dumps(plain), "or the test says nothing")
             self.assertNotIn(name, told)
         self.assertNotIn("sess-lost", told)
@@ -512,7 +500,7 @@ class Unread(Board):
     def test_designs_are_asked_for_once(self):
         self.worktree("feat/y")
         self.branch("feat/away", "src/away.py")
-        self.ok("main-broken", "arm", "--reason", sup.REASON)
+        self.past_consent("granted")  # so that there is a lock, and everything is read once
         answers = [SwarmError("state_unwritable", "cannot read the designs"), AssertionError("they were read again, without the lock")]
         with mock.patch.object(work_ops, "load_design_links", side_effect=answers) as asked, \
                 mock.patch.object(work_ops, "load_designs", side_effect=AssertionError("this reads them again")):
@@ -521,7 +509,7 @@ class Unread(Board):
         self.assertEqual({name: (lane["error"], lane["holds"], lane["stage"]) for name, lane in self.lanes(found).items()},
                          dict.fromkeys(("feat/x", "feat/y", "feat/away"), ("state_unwritable", None, "unknown")), "nobody knows, which is not clean")
         self.assertEqual(found["corrupt_receipts"], ["cannot read the designs"])
-        self.assertEqual(self.kinds(found), ["corrupt_receipt", "main_broken"] + ["unknown_lane"] * 3)
+        self.assertEqual(self.kinds(found), ["corrupt_receipt"] + ["unknown_lane"] * 3)
         self.assertEqual({lane["error"] for lane in self.board()["lanes"]}, {None}, "the next look finds them")
 
     def test_a_folder_that_nobody_can_list(self):

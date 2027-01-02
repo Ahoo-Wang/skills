@@ -12,7 +12,7 @@ from cofleet import base, config, gitio, outcome, policy, receipts, status, work
 
 
 class StatusTests(sup.RepoCase):
-    def test_status_is_readonly_and_summarizes_worktrees_locks_holds_broken_shipped_and_overlaps(self):
+    def test_status_is_readonly_and_summarizes_worktrees_locks_holds_shipped_and_overlaps(self):
         # 1) Completely empty state dir: status is strictly read-only and leaves nothing behind.
         before = sup.tree_hash(self.tmp)
         ran_empty = self.ok("status", "--json")
@@ -42,7 +42,7 @@ class StatusTests(sup.RepoCase):
         self.git("worktree", "add", "-q", "-b", "feat/gone", wt_missing, "refs/remotes/origin/main")
         shutil.rmtree(wt_missing)
 
-        # 3) Blocking review on feat/x (1/4), armed main-broken, active & stale locks, crashed work-run, unmerged shipped PR!
+        # 3) Blocking review on feat/x (1/4), active & stale locks, crashed work-run, unmerged shipped PR, and a mark of an older CLI that says nothing now!
         store = receipts.Store(sup.REPO_ID)
         store._make()
         real_subj = gitio.load_subject(gitio.open_repo(self.repo), None).data
@@ -63,7 +63,7 @@ class StatusTests(sup.RepoCase):
             "finding_index": [{"uid": "f-000000000001", "id": "F1", "blocking": True}],
             "cost_usd": 0.5, "usage": None, "duration_ms": 100, "cleanup": "confirmed", "log_path": None,
         })
-        self.ok("main-broken", "arm", "--reason", sup.REASON)
+        store.append("main_broken", None, {"action": "armed", "target_ref": real_subj["target_ref"], "reason": sup.REASON})
 
         active_lock = os.path.join(store.runs, "s-1111111111111111.lock")
         stale_lock = os.path.join(store.runs, "s-2222222222222222.lock")
@@ -107,7 +107,8 @@ class StatusTests(sup.RepoCase):
         self.assertEqual(res["locks"]["active"], ["s-1111111111111111.lock"])
         self.assertEqual(res["locks"]["stale"], ["s-2222222222222222.lock"])
         self.assertEqual([r["run_id"] for r in res["work_runs"]["crashed"]], ["i-crashed000000001"])
-        self.assertEqual([m["target_ref"] for m in res["main_broken"]], ["refs/remotes/origin/main"])
+        self.assertNotIn("main_broken", res)
+        self.assertNotIn(sup.REASON, json.dumps(res) + human)
         self.assertEqual([p["pr_number"] for p in res["unmerged_shipped"]], [42])
 
         overlaps = {(tuple(sorted(o["worktrees"])), tuple(o["paths"])): o["stacked"] for o in res["overlaps"]}
@@ -115,7 +116,7 @@ class StatusTests(sup.RepoCase):
         self.assertIs(overlaps[(("feat/stacked", "feat/x"), ("src/app.py",))], True)
 
         # Human output mentions key summaries cleanly.
-        for expected in ("blocking=1/4", "CRASHED(i-crashed000000001)", "MISSING", "PR #42", "overlap:", "broken:"):
+        for expected in ("blocking=1/4", "CRASHED(i-crashed000000001)", "MISSING", "PR #42", "overlap:"):
             self.assertIn(expected, human)
 
         self.check_redacted(res)
@@ -202,7 +203,7 @@ class StatusTests(sup.RepoCase):
         """--redact says as much about the state of the work, and nothing about what the work is."""
         res, human = self.ok("status", "--json", "--redact").result(), self.ok("status", "--redact").out
         for hidden in (self.tmp, sup.REPO_ID, "feat/", "wt-overlap", "src/app.py", "extra.py", "changed or untracked", "team/app", "example.com",
-                       "sess-lost", sup.REASON):
+                       "sess-lost"):
             self.assertIn(hidden, json.dumps(plain))
             self.assertNotIn(hidden, json.dumps(res) + human)
         self.assertEqual(res["repo_id"], "repo:" + base.sha256(sup.REPO_ID.encode())[:12])
@@ -223,7 +224,6 @@ class StatusTests(sup.RepoCase):
         lost = dict(lost, worktree_path="wt:" + lost["worktree_id"], session_id="<redacted>")
         self.assertEqual(res["work_runs"], {"active": [], "crashed": [lost]})
         self.assertIn(lost, [w["crashed_work_run"] for w in res["worktrees"]])
-        self.assertEqual(res["main_broken"], [dict(plain["main_broken"][0], reason="<redacted>")])
         self.assertEqual(res["unmerged_shipped"], [dict(
             plain["unmerged_shipped"][0], branch=branch["feat/x"], pr_url=None, forge_repo="forge_repo:" + base.sha256(b"team/app")[:12])])
         self.assertTrue(plain["overlaps"])
@@ -241,7 +241,6 @@ class StatusTests(sup.RepoCase):
             "repo_id": "", "target_ref": "refs/remotes/origin/release/secret", "locks": {},
             "worktrees": [worktree(None, None), worktree("main", []), worktree("master", []), worktree("feat/secret\udcff", [])],
             "work_runs": {"active": [{"run_id": "i-1", "worktree_id": "ab12", "worktree_path": "/srv/secret", "session_id": None}], "crashed": []},
-            "main_broken": [{"target_ref": ref, "reason": "secret"} for ref in ("refs/heads/main", "refs/heads/secret/main", "refs/remotes/secret/main")],
             "unmerged_shipped": [], "overlaps": [{"worktrees": ["/srv/secret", "HEAD"], "paths": ["secret.py", "b.py"], "stacked": False}],
             "uncompared": [{"worktree": "/srv/secret", "error": "usage"}, {"worktree": "secret", "error": "internal"}, {"worktree": "/srv/secret-2", "error": "usage"}],
             "corrupt_receipts": ["/srv/secret/1.json: its digest does not fit", "/srv/secret/2.json: its digest does not fit"],
@@ -254,7 +253,8 @@ class StatusTests(sup.RepoCase):
         self.assertEqual([w["branch"] for w in found["worktrees"]][:3], [None, "main", "master"])
         self.assertEqual([w["holds"] for w in found["worktrees"]], [None, [], [], []], "that nobody knows is still told from nothing")
         self.assertEqual(found["work_runs"]["active"], [{"run_id": "i-1", "worktree_id": "ab12", "worktree_path": "wt:ab12", "session_id": None}])
-        self.assertEqual([m["target_ref"].split(":")[0] for m in found["main_broken"]], ["refs/heads/main", "branch", "branch"])
+        self.assertEqual([str(status._redact_ref(ref)).split(":")[0] for ref in ("refs/heads/main", "refs/heads/secret/main", "refs/remotes/secret/main", None)],
+                         ["refs/heads/main", "branch", "branch", "None"])
         self.assertEqual(found["overlaps"], [{"worktrees": ["wt:ab12", "HEAD"], "paths": [], "path_count": 2, "stacked": False}])
         self.assertEqual(found["uncompared"], [
             {"worktree": "wt:ab12", "error": "usage"}, {"worktree": "branch:" + base.sha256(b"secret")[:8], "error": "internal"},
@@ -406,8 +406,10 @@ class Lanes(sup.RepoCase):
         """What `status` says of the worktree with a branch."""
         return next(w for w in self.ok("status", "--json", *args).result()["worktrees"] if w["branch"] == branch)
 
-    def gate(self, *args, place=None):
-        self.ok("gate", "--id", "look", *args, "--", "true", cwd=place or self.lane)
+    def record(self, onto=None):
+        """A receipt about what the lane has now that holds nothing and lets nothing go here: a waiver of a cap that nobody has met."""
+        receipts.Store(sup.REPO_ID).append("waiver", gitio.load_subject(gitio.open_repo(self.lane), onto).data, {
+            "hold": "run_cap", "finding_uids": [], "gate_ids": [], "reason": sup.REASON, "confirmation": {"method": "tty", "at_ns": 1}})
 
     def verify(self, *args, place=None):
         return self.ok("verify", "--json", *args, code=20, cwd=place or self.lane).result()
@@ -442,7 +444,7 @@ class Lanes(sup.RepoCase):
                          ("refs/remotes/origin/main", None, ["src/app.py", "src/lane.py"], 2), "nobody has said that it goes elsewhere")
 
     def test_the_base_that_its_last_receipt_names(self):
-        self.gate("--base", "cofleet")
+        self.record("cofleet")
         before = sup.tree_hash(self.tmp)
         found = self.look()
         self.assertEqual((found["target_ref"], found["inferred_base"], found["changed_paths"], found["ahead"]), (self.ONTO, self.ONTO, ["src/lane.py"], 1))
@@ -458,11 +460,11 @@ class Lanes(sup.RepoCase):
 
         self.add(self.lane, "src/lane.py", "x = 2\n")
         self.assertEqual(self.look()["inferred_base"], self.ONTO, "it stays so for the commits after that")
-        self.gate()
+        self.record()
         self.assertIsNone(self.look()["inferred_base"], "the last receipt counts")
 
     def test_a_base_that_is_gone_or_has_the_lane_already(self):
-        self.gate("--base", "cofleet")
+        self.record("cofleet")
         self.git("update-ref", self.ONTO, self.git("rev-parse", "HEAD", cwd=self.lane))
         found = self.look()
         self.assertEqual((found["inferred_base"], found["holds"], found["next_actions"]), (self.ONTO, [], []), "it is done there, and no change for the usual target")
@@ -471,7 +473,7 @@ class Lanes(sup.RepoCase):
         self.assertEqual((found["target_ref"], found["inferred_base"], found["changed_paths"]), ("refs/remotes/origin/main", None, ["src/app.py", "src/lane.py"]))
 
     def test_verify_against_another_base_than_the_last_receipt(self):
-        self.gate("--base", "cofleet")
+        self.record("cofleet")
         found = self.verify()
         self.assertEqual(found["target_ref"], "refs/remotes/origin/main", "it does as it was told")
         self.assertTrue(found["notes"][0].startswith("base_ref_mismatch: "), found["notes"])
@@ -482,8 +484,8 @@ class Lanes(sup.RepoCase):
         found = self.verify("--base", "cofleet")
         self.assertFalse([note for note in found["notes"] if note.startswith("base_ref_mismatch")])
         self.assertNotIn("check_base_ref", [one["action"] for one in found["next_actions"]])
-        ran = self.ok("gate", "--id", "look", "--", "true", cwd=self.lane)
-        self.assertIn("warning: base_ref_mismatch: ", ran.err, "a gate says it too, before its receipt names the other one")
+        ran = self.ok("review", "--author", "human", "--export-view", cwd=self.lane)
+        self.assertIn("warning: base_ref_mismatch: ", ran.err, "a review says it too, before its receipt names the other one")
 
     def test_a_branch_with_the_lanes_has_none_of_their_rounds(self):
         """Four lanes, and in each of them something was found and mended. One more has left something open."""
@@ -571,7 +573,7 @@ class Lanes(sup.RepoCase):
         def holds(found):
             return [hold["code"] for hold in found["holds"]]
 
-        self.gate("--base", "cofleet")
+        self.record("cofleet")
         found, told = self.look(), self.verify("--base", "cofleet")
         self.assertEqual((found["branch"], found["inferred_base"]), ("feat/lane", self.ONTO), "its last receipt has the longer name")
         self.assertEqual((holds(found), found["next_actions"]), (holds(told), told["next_actions"]))

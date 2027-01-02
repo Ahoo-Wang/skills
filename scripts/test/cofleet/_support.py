@@ -306,13 +306,6 @@ def subject(tree=1, *, head=None, base=100, tip=None, branch="feat/x", target="r
     }
 
 
-def merged_tree(about):
-    """The tree of the merge of a subject with its target: one for each tip, and that of the change itself where the target has not moved."""
-    if about["target_tip"] == about["merge_base"]:
-        return about["head_tree"]
-    return oid(int(about["head_tree"], 16) << 64 | int(about["target_tip"], 16))
-
-
 def finding(name="F1", severity="high", file="src/a.py", evidence="traced"):
     return {"id": name, "severity": severity, "evidence": evidence, "file": file, "line": 1, "title": "It breaks",
             "counterexample": "x = 0", "fix_guidance": "Hold x"}
@@ -402,14 +395,13 @@ class History:
     def consent(self, action, backend="claude", destination="anthropic:signed-in"):
         return self.add("consent", None, {"action": action, "backend": backend, "destination": destination})
 
-    def gate(self, about, name="unit", outcome="passed", scope="head", argv=("npm", "test"), authority="base_config", config=oid(77)):
-        tree = None if outcome == "conflict" else merged_tree(about) if scope == "merged" else about["head_tree"]
-        return self.add("gate", about, {"gate_id": name, "outcome": outcome, "scope": scope, "argv": list(argv), "authority": authority, "config_oid": config,
-                                        "tested_tree": tree})
+    def gate(self, about, outcome="passed"):
+        """What a CLI from before has written when it ran a gate. It holds nothing and releases nothing any more."""
+        return self.add("gate", about, {"gate_id": "unit", "outcome": outcome, "scope": "head", "argv": ["npm", "test"], "authority": "base_config",
+                                        "config_oid": oid(77), "tested_tree": about["head_tree"]})
 
-    def waive(self, about, hold, uids=(), gates=(), config=oid(77), gaps=None):
-        return self.add("waiver", about, {"hold": hold, "finding_uids": list(uids), "gate_ids": list(gates), "reason": REASON,
-                                          "config_oid": config if gates else None, "gaps": gaps})
+    def waive(self, about, hold, uids=(), gaps=None, **more):
+        return self.add("waiver", about, dict({"hold": hold, "finding_uids": list(uids), "gate_ids": [], "reason": REASON, "gaps": gaps}, **more))
 
 
 def uid_of(run, name):

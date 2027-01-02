@@ -131,5 +131,12 @@
     "change": "owner",
     "why": "Remove recurring_gate_escape retro-driven gate proposal trigger from multi-lane-swarm/SKILL.md (PR 1 of 2 removing local shadow-CI gates, design a-033fc4440d1c219c), proposing .cofleet.json only when the user explicitly asks for hard local gates. Rule removed on purpose: proposing local gates automatically on recurring_gate_escape.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/102"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "14b579e1014c",
+    "change": "owner",
+    "why": "Remove local gate runner and main-broken CLI commands from multi-lane-swarm/SKILL.md (PR 2 of 2, design a-c34a83416f2bcf7b) while keeping the manual MAIN-BROKEN board signal convention and pre-converge discipline intact. Rules removed on purpose: running cofleet.py gate / gate --merged, arming or clearing main-broken via CLI, and holding gate slots in worker briefs.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/103"
   }
 ]

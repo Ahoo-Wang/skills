@@ -46,7 +46,7 @@ with none it is `approved`, and what you found still goes into `findings`. List 
 - When `inputs` lists `dispute.md`, the CLI put it there and not the change: nobody has changed the code since the findings of
   `prior.json`, and you say whether they are findings at all, as it asks. Say `withdrawn` only with a `rationale` of at least
   20 characters that names the code, else `open`. `fixed` is taken for `open`, and the rebuttal beside it is a claim to check.
-- You can only read. That you ran no test and no build is `material: false`, if you name it at all: the gates do that.
+- You can only read. That you ran no test and no build is `material: false`, if you name it at all: CI does that.
 
 Answer with one JSON object and nothing else, no code fence; write all text in English and quote code/identifiers as-is:
 {"view_token":"","verdict":"approved|changes_requested|redesign_required","summary":"","reviewed_files":[],

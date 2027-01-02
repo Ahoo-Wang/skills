@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -296,41 +295,6 @@ def _counted(root: str, raw: tuple, base: str, head: str) -> list:
 def risk_changes(repo: Repo, subject: Subject) -> list:
     """The change as risk.py looks at it."""
     return _counted(repo.root, subject.raw, subject.base, subject.head)
-
-
-def differing(root: str, one: str, other: str, extra: dict | None = None) -> frozenset | None:
-    """The paths in which two commits or trees differ, both names of what is renamed, or None when git cannot tell. No file is read for it."""
-    flags = ("-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none")
-    code, out, _ = attempt(root, "diff-tree", *flags, one, other, extra=extra)
-    return frozenset(map(text, out.split(b"\0")[:-1])) if code == 0 else None
-
-
-def advanced(root: str, old: str, new: str) -> frozenset | None:
-    """The paths that a branch has changed on its way between two commits, or None when it did not go on from the old one or git cannot tell."""
-    went_on = attempt(root, "merge-base", "--is-ancestor", old, new)[0] == 0
-    return differing(root, old, new) if went_on else None
-
-
-def merge_diffs(repo: Repo, tip: str, head: str, states, made, verified: set | None = None) -> dict:
-    """{state: the paths in which the merge of these two commits differs from it}, for these commits or trees. `made` are (tip of then, HEAD of then,
-    tree that was tested) of earlier merges: each is made again, and if that comes to the same tree, it is a state too, and `verified` gets the three.
-    What git cannot tell is left out, so a conflict leaves nothing. It is done in an empty repository that borrows the objects, as the clone of a
-    gate does: neither the settings nor the attributes of this one have a say, and nothing is left behind."""
-    def merged(target: str, commit: str) -> str | None:
-        code, out, _ = attempt(repo.root, "merge-tree", "--write-tree", target, commit, extra=apart)
-        return text(out).partition("\n")[0] if code == 0 else None
-
-    with tempfile.TemporaryDirectory(prefix="cofleet-merge-") as folder:
-        apart = {"GIT_DIR": folder}
-        attempt(repo.root, "init", "--quiet", "--bare", "--template=", "--object-format=" + ("sha1" if len(head) == 40 else "sha256"), folder)
-        with open(os.path.join(folder, "objects", "info", "alternates"), "w", encoding="utf-8") as handle:
-            handle.write(os.path.join(repo.common_dir, "objects") + "\n")
-        now = merged(tip, head)
-        again = {(target, commit, tree) for target, commit, tree in made if now and merged(target, commit) == tree}
-        found = {state: differing(repo.root, state, now, apart) for state in {*states, *(tree for _, _, tree in again)}} if now else {}
-    if verified is not None:
-        verified.update(again)
-    return {state: paths for state, paths in found.items() if paths is not None}
 
 
 def merged_in(root: str, base: str, head: str) -> frozenset:

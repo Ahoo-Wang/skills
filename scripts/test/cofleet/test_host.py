@@ -256,8 +256,6 @@ class Host(RepoCase):
         self.assertIn("review_missing", self.ok("verify", code=20).out)
 
     def test_both_votes_on_a_change_of_high_risk(self):
-        self.on_target({".cofleet.json": '{"schema_version":1,"gates":{"unit":{"argv":["true"]}}}'})
-        self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
         self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
         self.trust()
         self.fake_claude()
@@ -265,7 +263,6 @@ class Host(RepoCase):
         self.bring()
         self.assertIn("review_missing", self.ok("verify", code=20).out)
         self.ok("review", "--author", "claude")
-        self.ok("gate", "--id", "unit")
         self.assertIn("risk:   high", self.ok("verify").out)
 
     def test_the_forms_of_an_answer(self):

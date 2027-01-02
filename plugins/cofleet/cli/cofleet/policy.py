@@ -21,8 +21,8 @@ OVERSIZED_LINES, OVERSIZED_FILES = 1500, 25
 ARCH_SURFACES = frozenset(("surface", "security", "cross_module", "plugin", "infra"))
 TRANSIENT = frozenset(("api_error", "rate_limited"))
 WAIVABLE = frozenset((
-    "main_broken", "open_blocking", "partial_review", "review_missing", "second_family_missing", "coverage_gap",
-    "gates_missing", "rework_cap", "run_cap", "risk_floor", "architect_missing",
+    "open_blocking", "partial_review", "review_missing", "second_family_missing", "coverage_gap", "rework_cap", "run_cap", "risk_floor",
+    "architect_missing",
 ))
 NAMED = frozenset(("claude", "gemini", "openai"))
 DELTA_EVIDENCE = {"claude": "tool_exact", "openai": "shell_heuristic"}  # the families whose delta run can be a vote, and how it shows its reads
@@ -41,8 +41,6 @@ class Situation:
     corrupt: list = field(default_factory=list)
     floor: tuple = ("routine", [])
     declared: str | None = None  # --risk
-    gates: dict = field(default_factory=dict)
-    config_oid: str | None = None
     run_cap: int = 16
     host_family: str | None = "gemini"  # None when the host does not review
     codex_enabled: bool = False  # False when the settings say that Codex does not review, or it is not here
@@ -56,9 +54,6 @@ class Situation:
     change_stats: list = field(default_factory=list)  # list[risk.Change] with exact line counts when available
     new_modules: frozenset = frozenset()  # newly added production units when require_architect_for.new_module is set
     non_default_target: str | None = None  # origin default ref name when target_ref differs from it
-    target_moves: dict = field(default_factory=dict)  # tip at which a gate was waived: the paths changed there since, None when nobody can tell
-    merge_diffs: dict = field(default_factory=dict)  # commit or tree: the paths in which the merge with the target as it is differs from it
-    excluded_runs: frozenset = frozenset()  # gate runs on an earlier merge that git does not come to any more: what they tested tells nothing
     recorded_target: str | None = None  # where the last receipt of this branch says that it goes, when that is another branch than this one
     merged_commits: frozenset = frozenset()  # those of the change that came in by a merge, as those of a lane do
     file_blobs: dict = field(default_factory=dict)  # (head_tree, path): (oid, mode) | None for files outside a change
@@ -68,7 +63,7 @@ class Situation:
 class Hold:
     code: str
     text: str
-    items: tuple = ()  # finding uids, gate ids or gaps
+    items: tuple = ()  # finding uids, run ids or gaps
 
 
 @dataclass
@@ -660,202 +655,6 @@ def oversized_notes(situation: Situation) -> list:
     return []
 
 
-def declared_argv(gate: dict, scope: str) -> list:
-    """The command that is declared for a gate on the tree of HEAD ("head"), or on the merge with the target ("merged")."""
-    return (gate.get("merged_argv") if scope == "merged" else None) or gate["argv"]
-
-
-def gate_authority(situation: Situation, name: str) -> str:
-    """What a run of a gate stands on. Only what the target declares speaks for itself: a run of a gate that was found because the target
-    declares none stays an ad hoc one, and counts because it names what was found."""
-    return "ad_hoc" if (situation.config_oid or "").startswith("auto:") else "base_config"
-
-
-def _runs_of(line: Lineage, name: str, gate: dict, same_tree: bool = True) -> list:
-    """The runs of a gate as it is declared now, on this very tree, or else those on the other trees of this work."""
-    wanted = {"gate_id": name, "authority": gate_authority(line.situation, name), "config_oid": line.situation.config_oid}
-    return [r for r in line.all if r["kind"] == "gate" and line.same_tree(r) is same_tree and all(r["body"][key] == value for key, value in wanted.items())
-            and r["body"]["argv"] == declared_argv(gate, r["body"]["scope"])]
-
-
-def _gate_runs(line: Lineage, name: str, gate: dict) -> tuple:
-    """(runs on the merge with the target as it is, those on a merge with it as it was at another time, runs on HEAD) of this very tree."""
-    runs = _runs_of(line, name, gate)
-    # From another merge base the same two trees merge into something else.
-    merged = [r for r in runs if r["body"]["scope"] == "merged" and r["subject"]["merge_base"] == line.now["merge_base"]]
-    present = [r for r in merged if r["subject"]["target_tip"] == line.now["target_tip"]]
-    earlier = [r for r in merged if r["subject"]["target_tip"] != line.now["target_tip"]]
-    return present, earlier, [r for r in runs if r["body"]["scope"] == "head"]
-
-
-def _is_apart(line: Lineage, gate: dict, run: dict) -> bool | None:
-    """Whether the present merge differs in the `paths` of a gate from the tree that a run has tested, or None when git cannot tell. Nor can it
-    for an excluded run, also when another commit has that very tree."""
-    paths = None if run["id"] in line.situation.excluded_runs else line.situation.merge_diffs.get(run["body"]["tested_tree"])
-    return None if paths is None else bool(_touched(gate["paths"], [{"path": path} for path in paths]))
-
-
-def _kept(line: Lineage, gate: dict, runs: list) -> list:
-    """Of these runs of a gate with `paths` the latest on a tree that has the same in all of these as the present merge, when it passed there.
-    Each tree has a last word of its own, by scope, which settles what was said of it before, also by an excluded run. When one did not pass, the
-    gate has to run again, whichever was tested later. Another commit that is known to differ in these has no word. But when the last one that
-    was tested is such a one, or one that nobody can compare, no older pass comes back after a revert. None is kept on a broken target."""
-    by_tree, tested = {}, [run for run in runs if run["body"]["tested_tree"]]  # a conflict has none, and tested nothing
-    for run in tested:
-        by_tree.setdefault((run["body"]["scope"], run["body"]["tested_tree"]), []).append(run)
-    live = [own for own in by_tree.values() if line.same_tree(own[-1]) or _is_apart(line, gate, own[-1]) is not True]
-    if (_armed(line) is not None or any(own[-1]["body"]["outcome"] != "passed" for own in live)
-            or not {line.now["target_tip"], line.now["merge_base"]} <= line.situation.merge_diffs.keys()
-            or any(not line.same_tree(run) and _is_apart(line, gate, run) is not False for run in tested[-1:])):
-        return []
-    return max((own for own in live if _is_apart(line, gate, own[-1]) is False), key=lambda own: own[-1]["created_ns"], default=[])
-
-
-def _deciding(line: Lineage, name: str, gate: dict, risk: str) -> list:
-    """The runs of a gate of which the last one decides. Those on the present merge go before all others, and HEAD is that merge as long as the
-    target has not moved. After that a gate with `paths` goes by what it has said on earlier merges, by HEAD only when it never ran on one, and
-    by other trees of this work only when it never ran on this one and the target declares it. Any other gate keeps a pass on HEAD on routine risk."""
-    present, earlier, at_head = _gate_runs(line, name, gate)
-    if present or (at_head and line.now["target_tip"] == line.now["merge_base"]):
-        return present or at_head
-    if "paths" in gate:
-        is_new = not _runs_of(line, name, gate)  # a run from another merge base is one on this tree too
-        others = _runs_of(line, name, gate, same_tree=False) if is_new and gate_authority(line.situation, name) == "base_config" else []
-        return _kept(line, gate, earlier or at_head or others)
-    return at_head if risk != "high" and at_head and at_head[-1]["body"]["outcome"] == "passed" else []
-
-
-def is_judged_on_merge(situation: Situation, name: str) -> bool:
-    """Whether a declared gate ran on the merge with the target as it is: from then on only such a run changes what is said of it."""
-    return bool(_gate_runs(Lineage(situation), name, situation.gates[name])[0])
-
-
-def _gate_state(line: Lineage, name: str, gate: dict, risk: str) -> tuple:
-    """(what is missing or "", a note or "") for a gate that is needed."""
-    own = _deciding(line, name, gate, risk)
-    if not own:
-        return "the target has moved; run it with --merged" if _gate_runs(line, name, gate)[2] else "it did not run on this tree", ""
-    if own[-1]["body"]["outcome"] != "passed":
-        return "its last run on the %s tree ended with %s" % (own[-1]["body"]["scope"], own[-1]["body"]["outcome"]), ""
-    if not line.same_tree(own[-1]):
-        about = name, own[-1]["body"]["tested_tree"][:12], own[-1]["id"]
-        return "", "gate_carried: %s passed on tree %s (%s), and nothing in its paths differs here" % about
-    failures = sum(1 for run in own if run["body"]["outcome"] != "passed")
-    return "", "gate %s passed after %d runs that did not" % (name, failures) if failures else ""
-
-
-def gate_evidence(situation: Situation, risk: str) -> list:
-    """The id of the run that decides for each declared gate that is satisfied. A command that nobody has declared is no evidence, whatever name it
-    was run under, nor is a run that a later one or one on the merge has replaced, or a carried one of a gate that nothing asks for here."""
-    line = Lineage(situation)
-    wanted = set(_gate_scope(line, risk)[0]) - waived_gates(line)
-    return [run["id"] for name, gate in situation.gates.items() for run in _deciding(line, name, gate, risk)[-1:]
-            if run["body"]["outcome"] == "passed" and (line.same_tree(run) or name in wanted)]
-
-
-def waived_gates(line: Lineage) -> set:
-    """The user let a gate go as it was declared then, and for a merge with the target as it was then. That may have gone on since, as
-    long as it has changed no file of this change."""
-    now, own = line.now, {change["path"] for change in line.now["changed"]}
-
-    def is_same_merge(then: dict) -> bool:
-        moved = line.situation.target_moves.get(then["target_tip"])
-        is_apart = moved is not None and then["merge_base"] == now["merge_base"] and own.isdisjoint(moved)
-        return then["target_tip"] == now["target_tip"] or is_apart
-
-    waivers = [w for w in line.waived("gates_missing") if w["body"].get("config_oid") == line.situation.config_oid and is_same_merge(w["subject"])]
-    return {name for w in waivers for name in w["body"]["gate_ids"]}
-
-
-def _needed(situation: Situation, risk: str, paths=None) -> dict:
-    """The gates that a change of this risk has to pass: when `paths` are given only those that are for one of these, and else every one."""
-    files = None if paths is None else [{"path": path} for path in paths]
-    return {name: gate for name, gate in situation.gates.items() if (gate["required_for"] == "all" or risk == "high")
-            and (files is None or "paths" not in gate or _touched(gate["paths"], files))}
-
-
-def _nothing_tests_it(situation: Situation) -> str:
-    """Why a change of high risk has no matching gate (emitted as a note rather than a hold)."""
-    if situation.gates:
-        return "no_base_gates: no changed file is in the `paths` of a declared gate (%s)" % ", ".join(situation.gates)
-    return "no_base_gates: the target branch declares no gate and its files speak for none, so nothing was tested"
-
-
-def _gate_scope(line: Lineage, risk: str) -> tuple:
-    """(the gates that are wanted, the names of those that nothing asks for, the gates that test the change itself or None when nobody can tell).
-    One with `paths` is wanted when the merge differs in these from where the change began, or from the target as it is. It tests the change
-    itself only by the latter: what else the target did there is no reason to take the change for tested. Every gate is wanted when git cannot
-    tell what the merge is, as for a conflict, or when the target is marked as broken, waived or not."""
-    now, every, tip, base = line.situation, _needed(line.situation, risk), line.now["target_tip"], line.now["merge_base"]
-    if _armed(line) is not None:
-        return every, [], every
-    own = [row["path"] for row in line.now["changed"]]
-    there, since = (own, own) if tip == base else (now.merge_diffs.get(tip), now.merge_diffs.get(base))
-    if there is None or since is None:
-        return every, [], _needed(now, risk, ()) or None
-    needed = _needed(now, risk, [*there, *since])
-    return needed, [name for name in every if name not in needed], _needed(now, risk, there)
-
-
-def _gates(line: Lineage, risk: str) -> tuple:
-    """([Hold], notes) of the gates that the target branch declares, or advisory notes for auto-discovered gates."""
-    waived, (needed, idle, covered) = waived_gates(line), _gate_scope(line, risk)
-    notes = ["gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else []
-    states = {name: _gate_state(line, name, gate, risk) for name, gate in needed.items() if name not in waived}
-    missing = {name: state[0] for name, state in states.items() if state[0]}
-    if risk == "high" and not covered and (covered is not None or not missing):
-        notes.append(_nothing_tests_it(line.situation))
-    if (line.situation.config_oid or "").startswith("auto:"):
-        notes += ["auto_gate_advisory: %s: %s (add .cofleet.json to enforce)" % pair for pair in missing.items()]
-        return [], notes + [note for _, note in states.values() if note]
-    holds = [Hold("gates_missing", "; ".join("%s: %s" % pair for pair in missing.items()), tuple(missing))] if missing else []
-    return holds, notes + [note for _, note in states.values() if note]
-
-
-def _source_notes(situation: Situation) -> list:
-    """Where the gates come from when the target declares none. Always said, so that nobody takes them for ones that somebody chose."""
-    if not situation.gates:
-        return ["no_gates_declared"]
-    if (situation.config_oid or "").startswith("auto:"):
-        return ["gates_discovered: %s, from the files of the target, because it declares no gate" % ", ".join(situation.gates)]
-    return []
-
-
-def _armed(line: Lineage) -> dict | None:
-    """The receipt that marked the target as broken, as long as that stands. `_alarm` is the same, unless the user has let it go."""
-    entries = [r for r in line.situation.receipts if r["kind"] == "main_broken" and r["body"]["target_ref"] == line.now["target_ref"]]
-    return entries[-1] if entries and entries[-1]["body"]["action"] == "armed" else None
-
-
-def _alarm(line: Lineage) -> dict | None:
-    armed = _armed(line)
-    return armed if armed and not line.waived("main_broken", armed["created_ns"]) else None
-
-
-def _unproven(line: Lineage, risk: str, since: int) -> list:
-    """The needed gates whose last run on the merge with the target as it is did not pass, or began to count before the target broke."""
-    last = {name: _gate_runs(line, name, gate)[0][-1:] for name, gate in _needed(line.situation, risk).items()}
-    return [name for name, runs in last.items() if not runs or runs[0]["body"]["outcome"] != "passed" or runs[0]["created_ns"] <= since]
-
-
-def _is_repair(line: Lineage, risk: str, alarm: dict) -> bool:
-    """Whether a change mends the broken target: every gate that it needs has passed on the merge of both. Without a gate nothing tells."""
-    return bool(_needed(line.situation, risk)) and not _unproven(line, risk, alarm["created_ns"])
-
-
-def _main_broken(line: Lineage, risk: str):
-    alarm = _alarm(line)
-    if alarm and not _is_repair(line, risk, alarm):
-        yield Hold("main_broken", "%s is marked as broken: %s; only a change whose gates pass on the merge with it may go (`cofleet.py gate "
-                                  "--merged`)" % (line.now["target_ref"], alarm["body"]["reason"]))
-
-
-def _repair_notes(line: Lineage, risk: str) -> list:
-    alarm = _alarm(line)
-    is_repair = alarm is not None and _is_repair(line, risk, alarm)
-    return ["main_broken_repair: %s is marked as broken, and the gates pass on the merge with it" % line.now["target_ref"]] if is_repair else []
-
-
 def rework_hold(line: Lineage, risk: str):
     trees, limit = line.blocking_trees(), line.rework_limit()
     if len(trees) >= limit and not line.is_settled(risk):
@@ -907,14 +706,12 @@ def evaluate(situation: Situation) -> Verdict:
     holds, waits, findings = list(_corrupt(situation)), _waits_for(line), line.open_findings()
     if waits:
         holds.append(Hold("active_review_in_flight", "these runs have not ended yet: %s" % ", ".join(waits), tuple(waits)))
-    holds.extend(_main_broken(line, risk))
     if findings:
         texts = ["%s %s %s:%d %s" % (uid, f["severity"], f["file"] or "-", f["line"], f["title"]) for uid, f, _ in findings]
         holds.append(Hold("open_blocking", "; ".join(texts), tuple(uid for uid, _, _ in findings)))
-    gate_holds, gate_notes = _gates(line, risk)
     arch_holds, arch_notes = _architect_check(line)
-    holds += [*_review_holds(line, risk), *gate_holds, *rework_hold(line, risk), *arch_holds]
-    notes = _base_notes(situation) + list(_notes_on_votes(line, risk)) + gate_notes + _repair_notes(line, risk)
+    holds += [*_review_holds(line, risk), *rework_hold(line, risk), *arch_holds]
+    notes = _base_notes(situation) + list(_notes_on_votes(line, risk))
     notes += ["disputed: every finding of review %s was withdrawn on this very tree, so it counts as an approval" % r["id"]
               for r in line.reviews if line.same_tree(r) and r["body"]["mode"] == "blind" and line.is_cleared(r)]
     notes += ["run %s ended without a result and still counts" % r["id"] for r in line.started
@@ -923,29 +720,7 @@ def evaluate(situation: Situation) -> Verdict:
     notes += _model_notes(line, risk) + arch_notes + _stop_the_line_notes(line, risk) + oversized_notes(situation)
     if situation.non_default_target:
         notes.append("target_ref %s is not origin default branch (%s)" % (line.now["target_ref"], situation.non_default_target))
-    return Verdict(risk, reasons, holds, notes + _advisory_notes(line) + _source_notes(situation))
-
-
-def missing_gates(situation: Situation) -> tuple:
-    """The declared gates that still hold the change. None that was waived."""
-    return next((hold.items for hold in evaluate(situation).holds if hold.code == "gates_missing"), ())
-
-
-def advisory_gates(situation: Situation) -> tuple:
-    """Auto-discovered gates that match this change and have not yet passed or been waived, for explicit `cofleet.py gate` runs."""
-    if not (situation.config_oid or "").startswith("auto:"):
-        return ()
-    line = Lineage(situation)
-    risk = line.risk()[0]
-    waived, needed = waived_gates(line), _gate_scope(line, risk)[0]
-    return tuple(name for name, gate in needed.items() if name not in waived and _gate_state(line, name, gate, risk)[0])
-
-
-def gates_for_repair(situation: Situation) -> tuple:
-    """The needed gates that have not passed on the merge since the target was marked as broken, also when they passed on HEAD."""
-    line = Lineage(situation)
-    alarm = _alarm(line)
-    return tuple(_unproven(line, line.risk()[0], alarm["created_ns"])) if alarm else ()
+    return Verdict(risk, reasons, holds, notes + _advisory_notes(line))
 
 
 def waivable(situation: Situation) -> dict:
@@ -1178,51 +953,6 @@ class _Plan:
 
     # The rest
 
-    def _is_merged_gate(self) -> bool:
-        """Whether gates run on the merge now. What stops for a failed gate and what runs the next one both go by this, so they never part."""
-        return "main_broken" in self.codes or self.line.now["target_tip"] != self.line.now["merge_base"]
-
-    def _gate_outcome(self, name: str) -> str | None:
-        present, _, at_head = _gate_runs(self.line, name, self.now.gates[name])
-        own = present if self._is_merged_gate() else present or at_head
-        return own[-1]["body"]["outcome"] if own else None
-
-    def _needed_gates(self) -> tuple:
-        hold, is_broken = self.codes.get("gates_missing"), "main_broken" in self.codes
-        names = list(dict.fromkeys([*(hold.items if hold and "*" not in hold.items else ()), *(gates_for_repair(self.now) if is_broken else ())]))
-        return hold, names
-
-    def about_gate_stops(self) -> None:
-        """Check before votes/gates whether a gate conflicted or deterministically failed on this tree, since fixing it replaces the tree."""
-        hold, names = self._needed_gates()
-        if self.is_moving or not names:
-            return
-        by_state = {name: self._gate_outcome(name) for name in names}
-        conflicts = [name for name, state in by_state.items() if state == "conflict"]
-        failed = [name for name, state in by_state.items() if state in ("failed", "mutated", "spawn_failed")]
-        if conflicts:
-            self.add("resolve_conflict", gates=conflicts, why="gate merge conflict against target; rebase or merge before rerunning")
-        if failed:
-            self.add("fix_gate", gates=failed, why=hold.text if hold else "gate failed on this tree")
-        if conflicts or failed:
-            self.is_moving = True
-
-    def _emit_gates(self, to_run: list, is_merged: bool, hold: Hold | None) -> None:
-        why = hold.text if hold else None
-        if self.risk_flag:
-            for name in to_run:
-                merged = is_merged or is_judged_on_merge(self.now, name)
-                self.add("run_gate", gates=[name], merged=True if merged else None, why=why,
-                         command="gate --id " + shlex.quote(name) + (" --merged" if merged else "") + self.base)
-        elif to_run:
-            self.add("run_gate", gates=to_run, merged=True if is_merged else None, why=why,
-                     command="gate" + (" --merged" if is_merged else "") + self.base)
-
-    def about_gates(self) -> None:
-        hold, names = self._needed_gates()
-        if names and not self.is_moving:
-            self._emit_gates(names, self._is_merged_gate(), hold)
-
     def about_design(self) -> None:
         design, gaps = self.codes.get("architect_missing"), self.codes.get("coverage_gap")
         if design:
@@ -1231,7 +961,7 @@ class _Plan:
             self.add("inspect_coverage_gap", gaps=list(gaps.items), why=gaps.text)
 
     def made(self) -> list:
-        corrupt, waits, broken = (self.codes.get(code) for code in ("corrupt_receipt", "active_review_in_flight", "main_broken"))
+        corrupt, waits = (self.codes.get(code) for code in ("corrupt_receipt", "active_review_in_flight"))
         if corrupt:  # nobody knows what else holds
             self.add("inspect_corrupt_receipt", why=corrupt.text)
             return self.actions
@@ -1243,9 +973,7 @@ class _Plan:
             return self.actions
         if waits:
             self.add("wait_active_run", runs=list(waits.items))
-        if broken:
-            self.add("resolve_main_broken", why=broken.text)
-        for about in (self.about_findings, self.about_rework, self.about_gate_stops, self.about_votes, self.about_gates, self.about_design):
+        for about in (self.about_findings, self.about_rework, self.about_votes, self.about_design):
             about()
         if all(one["action"] == "check_base_ref" or one.get("optional") for one in self.actions):
             first = next(iter(self.codes.values()))
@@ -1263,7 +991,7 @@ def action_text(action: dict) -> str:
     """A step for people: what to do, about what, and the call that does it."""
     about = [action[key] for key in ("reviewer", "mode", "reason", "base") if key in action] + list(action.get("early_stop", ()))
     about += ["optional"] if action.get("optional") else []
-    things = [thing for key in ("findings", "gates", "runs") for thing in action.get(key, ())]
+    things = [thing for key in ("findings", "runs") for thing in action.get(key, ())]
     text = action["action"] + (" (%s)" % ", ".join(about) if about else "") + (": " + ", ".join(things) if things else "")
     return text + (" -> cofleet.py " + action["command"] if "command" in action else "")
 

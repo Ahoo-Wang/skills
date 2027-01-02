@@ -82,5 +82,12 @@
     "change": "owner",
     "why": "Remove gate telemetry from retro (PR 1 of 2 removing local shadow-CI gates, design a-033fc4440d1c219c): update ship-pr/SKILL.md to drop stages.gate, gate_fail_rate, gate_spawn_failed, gate_mutated_tree, recurring_gate_escape, and gates_missing waiver-rate alerts, and clarify that the 50-run safety window counts model runs while historical gate receipts still load without corruption. Rules removed on purpose: gate_fail_rate, gate_spawn_failed, gate_mutated_tree, recurring_gate_escape, and gates_missing waiver-rate retro alerts.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/102"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "fd0bc6aa6531",
+    "change": "owner",
+    "why": "Remove local gate and main-broken CLI references from ship-pr/SKILL.md and references/ci-triage.md (PR 2 of 2, design a-c34a83416f2bcf7b): rely on remote CI checks and the manual MAIN-BROKEN board signal for target regressions while keeping legacy_hook_active, leak scan, merge-tree conflict checks, and SHA-pinned GitHub auto-merge checks intact. Rules removed on purpose: running cofleet.py gate before ship and using main-broken CLI commands during CI triage.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/103"
   }
 ]

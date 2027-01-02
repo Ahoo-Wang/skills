@@ -13,7 +13,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 
-from cofleet import backends, base, config, gitio, leak, policy, proc, repos, risk, schema, view, work_ops
+from cofleet import backends, base, config, gitio, leak, policy, proc, risk, schema, view, work_ops
 from cofleet.backends import claude as _claude, codex_app_server as _codex  # noqa: F401  (enter themselves as backends)
 from cofleet.base import CLI_DIR, PLUGIN_DIR, SwarmError, parse_json, say, sha256
 from cofleet.receipts import (  # noqa: F401  (MODEL_NAMES is for whoever looks for it here)
@@ -46,7 +46,7 @@ class Place:
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
         now.impl_links = work_ops.load_impl_links(self.store, now.corrupt)
         now.landed_ns = _landed_ns(self.repo, now)
-        _compare(self.repo, now)  # a gate, a waiver or a dispute may have come since the first look
+        now.file_blobs = _file_blobs(self.repo, now)  # a dispute may have come since the first look
         return now
 
 
@@ -65,35 +65,6 @@ def _landed_ns(repo: gitio.Repo, situation: policy.Situation) -> dict:
     about = [(r, wrote.intersection(change["path"] for change in r["subject"]["changed"])) for r in situation.receipts if wrote and r["subject"]]
     landed = gitio.delivered(repo.root, situation.subject, [r for r, shared in about if shared])
     return {path: r["created_ns"] for r, shared in about if r["id"] in landed for path in shared}  # they stand in the order of their writing
-
-
-def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
-    """{tip of the target at which the user let a gate of this tree go: the paths that have changed there since, None when nobody can tell}"""
-    tips = {waiver["subject"]["target_tip"] for waiver in policy.Lineage(situation).waived("gates_missing")}
-    return {tip: gitio.advanced(repo.root, tip, situation.subject["target_tip"]) for tip in tips}
-
-
-def _past_merges(runs: list, now: dict) -> dict:
-    """{id: (tip of the target, HEAD, tested tree)} of the runs on a merge, but for those on that of this very tree with the target as it is."""
-    return {r["id"]: (r["subject"]["target_tip"], r["subject"]["head_sha"], r["body"]["tested_tree"]) for r in runs
-            if r["body"]["scope"] == "merged" and any(r["subject"][key] != now[key] for key in ("head_tree", "merge_base", "target_tip"))}
-
-
-def _merge_diffs(repo: gitio.Repo, situation: policy.Situation) -> tuple:
-    """({commit or tree: the paths in which the merge with the target as it is differs from it}, the ids of the runs on a merge that git does not
-    come to any more). The first has the target, the merge base, HEAD and whatever a gate with `paths` has tested, also when it failed. It is only
-    for such gates, once the target moved or one it declares ran on another tree. A run of the second tells nothing, even if HEAD has its tree."""
-    line, now, scoped = policy.Lineage(situation), situation.subject, {name for name, gate in situation.gates.items() if "paths" in gate}
-    tip, base = now["target_tip"], now["merge_base"]
-    runs = [r for r in line.all if r["kind"] == "gate" and r["body"]["gate_id"] in scoped and r["body"]["tested_tree"]
-            and (line.same_tree(r) or policy.gate_authority(situation, r["body"]["gate_id"]) == "base_config")]
-    if not scoped or (tip == base and all(map(line.same_tree, runs))):
-        return {}, frozenset()
-    states = {tip, base, now["head_tree"], *(r["body"]["tested_tree"] for r in runs if r["body"]["scope"] == "head")}
-    past, verified = _past_merges(runs, now), set()
-    made = {then for then in set(past.values()) if gitio.attempt(repo.root, "merge-base", "--is-ancestor", then[0], tip)[0] == 0}
-    diffs = gitio.merge_diffs(repo, tip, now["head_sha"], states, made, verified)
-    return diffs, frozenset(name for name, then in past.items() if then not in verified)
 
 
 def _outside_paths(reviews: list, now_paths: set) -> set:
@@ -137,13 +108,6 @@ def _file_blobs(repo: gitio.Repo, situation: policy.Situation) -> dict:
     return found
 
 
-def _compare(repo: gitio.Repo, situation: policy.Situation) -> None:
-    """Add what only git can tell of the states that the receipts are about. It holds for the receipts that are known now."""
-    situation.target_moves = _target_moves(repo, situation)
-    situation.merge_diffs, situation.excluded_runs = _merge_diffs(repo, situation)
-    situation.file_blobs = _file_blobs(repo, situation)
-
-
 def usual_target(repo: gitio.Repo) -> str | None:
     """The branch that a change goes to when nobody names another one."""
     try:
@@ -181,7 +145,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
     passes them on, and then the disk is not asked again: `links` are (those of `implement` runs, what is wrong with others), and `design_links`
     a list, or the SwarmError that came instead. An empty `worktree_id` is for a branch that no worktree has."""
     data = subject.data
-    declared = repos.load(repo.root, data["target_tip"])
+    declared = config.load_repo_config(gitio.base_file(repo.root, data["target_tip"], config.REPO_CONFIG))
     loaded = ledger if ledger is not None else store.load()
     corrupt = list(loaded.corrupt)  # a copy, as the ledger may be that of other worktrees too
     if links is None:
@@ -200,8 +164,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
     now = policy.Situation(
         subject=data, receipts=loaded.receipts, states=loaded.states, corrupt=corrupt,
         floor=risk.diff_risk_floor(stats, declared.high_risk_paths),
-        declared=declared_risk, gates=declared.gates, config_oid=declared.oid,
-        run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
+        declared=declared_risk, run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
         codex_enabled=settings["codex"]["enabled"] and proc.find_binary("codex") is not None,
         worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16] if worktree_id is None else worktree_id,
         delivered_ids=landed, require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
@@ -211,7 +174,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         merged_commits=merged,
     )
     now.landed_ns = _landed_ns(repo, now)
-    _compare(repo, now)
+    now.file_blobs = _file_blobs(repo, now)
     return now
 
 

@@ -21,7 +21,7 @@ from cofleet.receipts import CLOSING_RULES, Store
 
 TOKEN = "gh" + "p_" + "aZ3kP9qL2mX7vB5nR8tY1wC4dF6gH0jKsW2e"
 REVIEW = ("review", "--author", "human")
-GATES = {".cofleet.json": '{"schema_version":1,"gates":{"unit":{"argv":["true"]}}}'}
+LEGACY_GATES = {".cofleet.json": '{"schema_version":1,"gates":{"unit":{"argv":["false"]}}}'}  # what an older file says; nothing runs it
 
 
 def begin(case, *args):
@@ -74,7 +74,7 @@ class Review(RepoCase):
         self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"]), ("approved", 0))
         self.ok("verify")
 
-    def test_a_fix_for_a_gate_alone(self):
+    def test_a_fix_for_a_failed_check_alone(self):
         """Nothing was ever found, so there is no prior.json, and no finding that an answer could name."""
         self.ok(*REVIEW)
         self.commit("fix", {"src/app.py": "def one():\n    return 3\n"})
@@ -364,7 +364,7 @@ class Review(RepoCase):
 class Delta(RepoCase):
     """On high risk a delta run does for another blind one of the CLI, however much has changed since the last of these."""
 
-    base_files = dict(RepoCase.base_files, **GATES)
+    base_files = dict(RepoCase.base_files, **LEGACY_GATES)
     change = {".github/workflows/ci.yml": "on: push\n", "src/app.py": "def one():\n    return 2\n"}
     fix = {"src/app.py": "def one():\n    return 3\n"}  # two production lines
 
@@ -393,10 +393,9 @@ class Delta(RepoCase):
         self.commit("fix", self.fix)
         self.ok(*REVIEW, "--delta")
         out = self.ok("verify", code=20).out
-        for hold in ("review_missing", "second_family_missing", "gates_missing"):
+        for hold in ("review_missing", "second_family_missing"):
             self.assertIn("\nhold:   %s: " % hold, out, "a delta run alone approves nothing")
         self.host()
-        self.assertEqual(self.ok("gate").done["outcome"], "passed")
         ran = self.ok("verify")
         anchor, delta = (one for one in self.receipts().of("review") if one["body"]["source"] == "cli")
         self.assertIn("risk:   high", ran.out)
@@ -414,7 +413,6 @@ class Delta(RepoCase):
         self.commit("fix", dict(self.fix, **{"src/b.py": "b = 1\n" * 399, "skills/x/SKILL.md": "w\n" * 401}))
         self.ok(*REVIEW, "--delta")
         self.host()
-        self.ok("gate")
         self.assertIn("\nnote:   first_vote: delta run ", self.ok("verify").out)
 
     def test_a_delta_run_and_a_blind_one_side_by_side(self):
@@ -429,7 +427,6 @@ class Delta(RepoCase):
         child.communicate(timeout=60)
         self.assertEqual(self.receipts().of("review")[-1]["body"]["outcome"], "interrupted")
         self.host()
-        self.ok("gate")
         self.assertIn("first_vote: delta run", self.ok("verify").out, "a run that came to nothing is not what it builds on")
 
     def test_a_rebase_wants_a_blind_run(self):
@@ -811,16 +808,15 @@ class Refused(RepoCase):
         self.refuse("repo_config_invalid", 78)
 
     def test_a_target_whose_file_is_wrong(self):
-        """It is never taken for none: a gate or a path of high risk would be gone, and nobody would hear of it. That the Makefile of the target
-        says how it is tested does not make up for that."""
+        """It is never taken for none: a path of high risk would be gone, and nobody would hear of it. That holds for a part that does nothing too."""
         self.trust()
-        self.on_target({".cofleet.json": '{"schema_version":1,"gates":{"A b":{"argv":["true"]}}}', "Makefile": "test:\n\ttrue\n"})
-        for args in (REVIEW, ("verify",), ("gate", "--id", "unit"), ("status",), ("waive", "--hold", "review_missing", "--reason", REASON),
+        self.on_target({".cofleet.json": '{"schema_version":1,"gates":{"A b":{"argv":["true"]}}}'})
+        for args in (REVIEW, ("verify",), ("status",), ("waive", "--hold", "review_missing", "--reason", REASON),
                      (*REVIEW, "--export-view", os.path.join(self.tmp, "view"))):
             self.assertIn(".cofleet.json of the target branch", self.refuse("repo_config_invalid", 78, *args).err, args)
         self.assertIn("repo_config_invalid: ", self.refuse("repo_config_invalid", 78, "doctor", "--json").result()["target"])
-        self.on_target(GATES)
-        self.ok("gate", "--id", "unit")
+        self.on_target(LEGACY_GATES)
+        self.assertEqual([hold["code"] for hold in self.ok("verify", "--json", code=20).result()["holds"]], ["review_missing"])
 
     def test_no_claude(self):
         self.trust()
@@ -836,8 +832,7 @@ class Refused(RepoCase):
         """It must not become the one below the home, where the receipts of real work are."""
         self.trust()
         for value in ("", "  "):
-            for args in (REVIEW, ("verify",), ("doctor",), ("gate", "--id", "unit"), ("waive", "--hold", "run_cap", "--reason", REASON),
-                         ("main-broken", "arm", "--reason", REASON)):
+            for args in (REVIEW, ("verify",), ("doctor",), ("waive", "--hold", "run_cap", "--reason", REASON)):
                 ran = self.ok(*args, code=69, COFLEET_STATE_DIR=value)
                 self.assertEqual((ran.error, ran.done["receipt"]), ("state_unwritable", None), args)
                 self.assertIn("COFLEET_STATE_DIR is set but empty", ran.err)
@@ -888,7 +883,7 @@ class Refused(RepoCase):
         self.refuse("independent_reviewer_unavailable", 22)
         self.confirmed("waive", "--hold", "second_family_missing", "--reason", REASON)
         self.ok(*REVIEW)
-        self.assertIn("no_base_gates:", self.ok("verify").out)
+        self.assertIn("risk:   high", self.ok("verify").out)
         self.commit("more", {"b.txt": "b\n"})
         self.assertEqual(self.ok(*REVIEW, code=22).error, "independent_reviewer_unavailable", "the waiver ends with its tree")
 
@@ -959,11 +954,10 @@ class ReadOnly(RepoCase):
     def test_what_only_looks_leaves_nothing(self):
         self.fake_claude()
         self.trust()
-        self.ok("main-broken", "arm", "--reason", REASON)
-        self.ok("main-broken", "clear", "--reason", REASON)
+        self.past_consent("granted")
         before = tree_hash(self.tmp)
         for args, code in ((("doctor",), 0), (("doctor", "--live", "--json"), 0), (("verify",), 20), (("verify", "--json"), 20),
-                           (("main-broken", "status"), 0), (("review", "--help"), 0), (("--help",), 0)):
+                           (("status",), 0), (("review", "--help"), 0), (("--help",), 0)):
             ran = self.ok(*args, code=code)
             self.assertIsNone(ran.done["receipt"])
             self.assertEqual(tree_hash(self.tmp), before, args)
@@ -978,36 +972,26 @@ class ReadOnly(RepoCase):
     def test_what_the_doctor_says(self):
         """Nobody has set anything on this computer, and nothing is missing."""
         self.fake_claude()
-        self.on_target(GATES)
         ran = self.ok("doctor", "--live", "--json")
         facts = ran.result()
         self.assertEqual(facts["claude"], {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max", "version": "2.1.358",
                                            "destination": "anthropic:signed-in"})
         self.assertEqual((facts["quota"], facts["config"]["effort"]), ({"five_hour": 12, "seven_day": 38}, "xhigh"))
-        self.assertEqual((facts["repository"]["id"], facts["target"]["gates"]), ("git.example.com/team/app", {"unit": "all"}))
+        self.assertEqual((facts["repository"]["id"], facts["target"]), ("git.example.com/team/app", {"target": "refs/remotes/origin/main"}))
         self.assertFalse({"quota_error", "consent", "routing"} & set(facts))
         ran = self.ok("doctor", "--live")
         for hidden in ("person@example.com", "Secret Org", "org-1"):
             self.assertNotIn(hidden, ran.out + ran.err)
         self.assertIn("quota:      five_hour 12, seven_day 38", ran.out)
 
-    def test_the_doctor_says_whose_gates_they_are(self):
+    def test_the_doctor_says_where_a_change_goes(self):
+        """Whether a file of the target is there, or an older one with a part that does nothing by now, is no matter as long as it can be read."""
         self.fake_claude()
         self.trust()
-        self.on_target(GATES)
-        self.assertEqual(self.ok("doctor", "--json").result()["target"], {
-            "target": "refs/remotes/origin/main", "gates": {"unit": "all"}, "sources": {"unit": "repo"}})
-        slow = {"unit": {"argv": ["true"]}, "slow": {"argv": ["true"], "required_for": "high"}}
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": slow}), "go.mod": "module x\n"})
-        self.assertEqual(self.ok("doctor", "--json").result()["target"], {
-            "target": "refs/remotes/origin/main", "gates": {"unit": "all", "slow": "high"}, "sources": {"unit": "repo", "slow": "repo"}})
-        self.assertIn("slow repo", self.ok("doctor").out)
-        self.on_target({".cofleet.json": None, "pom.xml": "<project/>\n"})
-        self.assertEqual(self.ok("doctor", "--json").result()["target"], {
-            "target": "refs/remotes/origin/main", "gates": {"go-test": "all", "maven-test": "all"}, "sources": {"go-test": "auto", "maven-test": "auto"}})
-        self.assertIn("maven-test auto", self.ok("doctor").out)
-        self.on_target({"go.mod": None, "pom.xml": None})
-        self.assertEqual(self.ok("doctor", "--json").result()["target"], {"target": "refs/remotes/origin/main", "gates": {}, "sources": {}})
+        for files in ({"pom.xml": "<project/>\n"}, LEGACY_GATES):
+            self.on_target(files)
+            self.assertEqual(self.ok("doctor", "--json").result()["target"], {"target": "refs/remotes/origin/main"}, files)
+        self.assertIn("\ntarget:     target refs/remotes/origin/main\n", self.ok("doctor").out)
 
     def test_the_doctor_counts_the_runs_of_every_repository(self):
         self.fake_claude()
@@ -1209,12 +1193,12 @@ class Itself(RepoCase):
         python = ("/usr/bin/python3", "-B", "-I")
         if not os.path.exists(python[0]):
             self.skipTest("there is no %s" % python[0])
-        self.on_target(GATES)
+        self.on_target(LEGACY_GATES)
         self.git("reset", "-q", "--hard", "refs/remotes/origin/main")
         self.commit("change", {"src/app.py": "x\n"})
         self.trust()
         self.fake_claude()
-        for args in (("doctor", "--live"), REVIEW, ("gate",), ("gate", "--id", "unit"), ("gate", "--id", "unit", "--merged"), ("verify",),
+        for args in (("doctor", "--live"), REVIEW, ("verify",), ("status",), ("dashboard",),
                      ("review", "--author", "human", "--export-view", os.path.join(self.tmp, "view"))):
             self.ok(*args, python=python)
         self.commit("more", {"b.txt": "b\n"})
@@ -1224,7 +1208,7 @@ class Itself(RepoCase):
 
     def test_a_relative_path_to_it(self):
         relative = os.path.relpath(CLI, self.repo)
-        done = subprocess.run(["python3", "-B", relative, "main-broken", "status"], cwd=self.repo, stdout=subprocess.PIPE,
+        done = subprocess.run(["python3", "-B", relative, "status"], cwd=self.repo, stdout=subprocess.PIPE,
                               env=clean_env(COFLEET_STATE_DIR=self.state, COFLEET_CONFIG_DIR=self.config))
         self.assertEqual(done.returncode, 0)
 

@@ -245,15 +245,5 @@ class Live(sup.TempCase):
         self.assertEqual(states(), [])
 
 
-class Gate(sup.RepoCase):
-    def test_a_gate_says_which_it_is_while_it_runs(self):
-        said = os.path.join(self.tmp, "said")
-        self.ok("gate", "--id", "look", "--", "sh", "-c", "cat '%s'/repos/*/runs/g-*.lock > '%s'" % (self.state, said))
-        with open(said, "rb") as handle:
-            found = base.parse_json(handle.read())
-        self.assertGreater(found.pop("started_ns"), 0)
-        self.assertEqual(found, {"kind": "gate", "gate_id": "look", "scope": "head", "branch": "feat/x", "worktree_id": runs.worktree_id(self.repo)})
-
-
 if __name__ == "__main__":
     unittest.main()

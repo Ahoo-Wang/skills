@@ -56,8 +56,9 @@ Fetch `origin` first (`git fetch origin`) and run `verify` on the current `HEAD`
 holds one, `next_actions` of `verify --json` names every step that is left; take them from there and not from memory. Keep
 concurrent heavy write branches to 2–3 per repository to minimize overlaps and rebase regressions.
 
-While you still mend, run only the fast tests of what you touch. On the final tree run the full `gate`, then `verify`, then `ship`,
-with no commit in between: gates and approvals count for one tree only.
+While you still mend, run only the fast tests of what you touch. On the final tree run the build and the tests of the repository
+once, then `verify`, then `ship`, with no commit in between: an approval counts for one tree only. Neither command runs a test.
+Whether the merge with the target passes, the required checks of its CI say after the push, so watch them.
 
 ```bash
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py ship --base main --title 'Fix parser' --body-file pr-body.md --json
@@ -68,13 +69,13 @@ for one target only one ships at a time.
 
 ### A branch that stands on another one
 
-- **`--base` is the branch that the PR goes to,** the same for `review`, `gate`, `verify` and `ship`. A stacked PR names the branch
+- **`--base` is the branch that the PR goes to,** the same on every call of `review`, `verify` and `ship`. A stacked PR names the branch
   below it, for as long as that is not merged. When the calls differ, `verify` notes `base_ref_mismatch` with the ref that the
   last receipt was for, and `next_actions` has `check_base_ref`.
 - **After the branch below is merged,** rebase with `git rebase --onto origin/main <old-tip-of-the-branch-below> <branch>`, then
-  review, gate and ship against `main`. What was approved against the old base does not count for the new one.
+  review, test and ship against `main`. What was approved against the old base does not count for the new one.
 - **A local integration branch** collects lanes that only make sense together. Each lane is verified with
-  `--base <integration-branch>` and merged into it with a merge commit; nothing of it is pushed. The whole is then reviewed, gated
+  `--base <integration-branch>` and merged into it with a merge commit; nothing of it is pushed. The whole is then reviewed, tested
   and shipped once onto `main`. What a lane has settled is not counted again there, and what it has left open holds the whole.
 
 ### Title and body
@@ -122,7 +123,7 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py ship --base main --title 'Fix 
   (`detached_head`, `push_to_base_branch`).
 - Exactly one resolved push URL on `origin` (`multi_push_url` refuses multi-URL remotes).
 - Clean merge with `target_tip` via `git merge-tree --write-tree` (`merge_conflict`).
-- All `verify` review, gate, and `main_broken` policy rules (`policy.evaluate`).
+- Every hold that `verify` knows (`policy.evaluate`): the reviews, the design that the target wants, and the limits of rework.
 - Full `scan` across `merge_base..HEAD`, branch, title, and body (`pre_disclosure_secret`).
 - Remote target tip via `git ls-remote` (`base_moved` if remote moved since fetch).
 - Fast-forward check against remote branch SHA (`non_fast_forward`, or `remote_head_unseen` if `--force-rewrite` is

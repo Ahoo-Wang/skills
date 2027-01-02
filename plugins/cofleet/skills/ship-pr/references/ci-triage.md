@@ -7,26 +7,18 @@ When CI fails on an open PR, inspect the actual failure logs before pushing anot
 | Class | Signal | Action |
 |---|---|---|
 | Transient flake | Network timeout, runner crash, or unrelated infra error | Re-run failed jobs on the forge (`gh run rerun <run-id> --failed`); do not push a dummy commit |
-| `main` regression | Same test fails on the target branch itself | Stop retrying; mark target broken with `main-broken arm`, land a surgical repair PR once its `gate --merged` passes, then `main-broken clear` |
-| PR `gate_escape` | Failure is caused by this branch's diff | Reproduce locally, add a regression test, re-run gates and review, then update the PR via `ship --update` |
+| `main` regression | Same test fails on the target branch itself | Stop retrying, and tell everybody who ships there ([below](#when-the-target-itself-is-broken)) |
+| Regression of this PR | Failure is caused by this branch's diff | Reproduce locally, add a regression test, run the failing check again by hand, have the new tree reviewed, then update the PR via `ship --update` |
 
-While `main-broken` is armed on a target branch, `verify` and `ship` hold every PR targeting that base with `main_broken`,
-but for one that mends it. What shows that are the gates on the merge of both, run after the target was marked:
+### When the target itself is broken
 
-```bash
-python3 -B -I /abs/path/to/cofleet/cli/cofleet.py gate --merged
-```
+The CLI knows nothing of it, and holds no PR for it. So this is a rule for whoever ships there:
 
-When every gate that the change needs has passed there, `verify` notes `main_broken_repair`, and the repair PR goes out like any
-other, reviews included. Nobody has to waive anything. A gate that passed on `HEAD` alone proves nothing here. Where the
-repository has no gate at all, or the broken check is none of the gates, show the fix to the user. For the first case the
-tree-scoped waiver is left; Antigravity asks them, and that one answer counts:
-
-```bash
-python3 -B -I /abs/path/to/cofleet/cli/cofleet.py waive --hold main_broken --reason "surgical unblock PR for main"
-```
-
-Once the repair PR has merged and target CI is green, clear the hold with `cofleet.py main-broken clear --reason "…"`.
+1. Post `MAIN-BROKEN <sha> <symptom> <owner>` on the board ([the signals](../../multi-lane-swarm/SKILL.md#6-cross-swarm-protocol-exactly-3-signals)),
+   or tell the user when there is none. One owner mends it, and all others hold their `ship` until they are told that it is over.
+2. Land one surgical repair PR, reviewed like any other. Before that, run the broken check by hand on the merge of the repair with the
+   target. Its own CI shows the same after the push.
+3. When the CI of the target is green again, post that it is over. Then the others fetch the target, and go on.
 
 Cancelled runs (`CANCELLED`, such as superseded workflow runs after a push) are not counted as real CI failures by
 `outcome sync`.
@@ -39,7 +31,7 @@ Cancelled runs (`CANCELLED`, such as superseded workflow runs after a push) are 
 git fetch origin
 ```
 
-2. Apply the fix (or rebase onto `origin/main`), commit locally, and re-run required review and gates on the new tree.
+2. Apply the fix (or rebase onto `origin/main`), commit locally, and run the tests and the required review anew on the new tree.
 3. Push the update with one command:
 
 ```bash

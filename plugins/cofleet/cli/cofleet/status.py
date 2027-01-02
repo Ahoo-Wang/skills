@@ -1,7 +1,7 @@
 from __future__ import annotations
 # Read-only, offline repository status across all linked worktrees (`cofleet.py status`): worktree cleanliness, holds & next
-# steps, blocking trees n/4, active/idle/stale locks & crashed work-runs, armed main-broken targets, unmerged local shipped
-# PRs, and pairwise changed-path overlaps across active local worktrees.
+# steps, blocking trees n/4, active/idle/stale locks & crashed work-runs, unmerged local shipped PRs, and pairwise changed-path
+# overlaps across active local worktrees.
 
 import functools
 import os
@@ -13,8 +13,8 @@ from cofleet.base import SwarmError, sha256
 
 REDACTED = "<redacted>"
 USUAL_BRANCHES = ("main", "master", "HEAD")  # their names say nothing about the work
-PLAIN = ("action", "reviewer", "mode", "reason", "findings", "runs", "merged", "early_stop", "optional")  # what a step says without a name of anything
-NOT_BESIDE_EDITS = ("ready_to_ship", "run_gate")  # these are about what is committed, and refused as long as something is not
+PLAIN = ("action", "reviewer", "mode", "reason", "findings", "runs", "early_stop", "optional")  # what a step says without a name of anything
+NOT_BESIDE_EDITS = ("ready_to_ship",)  # this is about what is committed, and refused as long as something is not
 
 
 @dataclass
@@ -67,15 +67,6 @@ def _ahead_count(root: str, target_tip: str, head_sha: str) -> int:
         return 0
     out = gitio.line(root, "rev-list", "--count", target_tip + ".." + head_sha)
     return int(out) if out.isdigit() else 0
-
-
-def _armed_main_broken(ledger: receipts.Ledger) -> list:
-    latest = {rec["body"]["target_ref"]: rec for rec in ledger.of("main_broken")}
-    return [
-        {"target_ref": ref, "reason": rec["body"]["reason"], "created_ns": rec["created_ns"]}
-        for ref, rec in sorted(latest.items())
-        if rec["body"]["action"] == "armed"
-    ]
 
 
 def _unmerged_shipped(repo: gitio.Repo, deliv: outcome.DeliveryLedger) -> list:
@@ -260,7 +251,6 @@ def redact_report(report: dict) -> dict:
         target_ref=_redact_ref(report["target_ref"]),
         **{name: [_redact_worktree(wt) for wt in report[name]] for name in ("worktrees", "branches") if name in report},
         work_runs={state: [_redact_run(run) for run in found] for state, found in report["work_runs"].items()},
-        main_broken=[dict(m, target_ref=_redact_ref(m["target_ref"]), reason=REDACTED) for m in report["main_broken"]],
         unmerged_shipped=[dict(p, branch=_redact_branch(p["branch"]), forge_repo=_mark("forge_repo", p["forge_repo"]), pr_url=None)
                           for p in report["unmerged_shipped"]],
         overlaps=[dict(o, worktrees=[_redact_label(label, marks) for label in o["worktrees"]], paths=[], path_count=len(o["paths"]))
@@ -272,7 +262,7 @@ def redact_report(report: dict) -> dict:
 
 def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: str | None = None, redact: bool = False, *,
             loaded: Loaded | None = None, seen: dict | None = None, resolve: Callable | None = None, beside: list | None = None) -> dict:
-    """Inspect all worktrees, locks, holds, main-broken targets, unmerged shipped PRs, and overlaps offline. For whoever shows more than that: what is
+    """Inspect all worktrees, locks, holds, unmerged shipped PRs, and overlaps offline. For whoever shows more than that: what is
     `loaded` already is not read again, `resolve` stands for `gitio.resolve_target` of this repository, `seen` is filled with what each verdict goes by,
     and the branches `beside` the worktrees, each a `gitio.Worktree` without a path, are looked at too, for a list `branches` of their own."""
     loaded, resolve = loaded or _load(store), resolve or functools.partial(gitio.resolve_target, repo)
@@ -292,7 +282,6 @@ def examine(repo: gitio.Repo, store: receipts.Store, settings: dict, base_ref: s
     report = {
         "repo_id": store.repo_id, "target_ref": target_ref, "target_tip": target_tip,
         "worktrees": wts, "locks": locks, "work_runs": work_runs,
-        "main_broken": _armed_main_broken(ledger),
         "unmerged_shipped": _unmerged_shipped(repo, loaded.delivery),
         "overlaps": overlaps,
         "uncompared": [{"worktree": wt["branch"] or wt["path"], "error": wt["error"]} for wt in wts if wt["error"]],
@@ -352,7 +341,6 @@ def render(report: dict) -> str:
             len(locks["active"]), len(locks["stale"]), ", ".join(locks["active"] + locks["stale"])[:120]))
     if wrs["crashed"]:
         rows += ["crashed:  %s wt=%s session=%s" % (r["run_id"], r["worktree_id"], r["session_id"] or "unknown") for r in wrs["crashed"]]
-    rows += ["broken:   %s (%s)" % (m["target_ref"], m["reason"]) for m in report["main_broken"]]
     rows += ["shipped:  PR #%d %s (%s) %s" % (p["pr_number"], p["branch"], p["head_sha"][:12], p["pr_url"] or "-") for p in report["unmerged_shipped"]]
     rows += [_overlap_line(o) for o in report["overlaps"]]
     rows += ["overlap:  unknown for %s, which was not compared (error=%s)" % (u["worktree"], u["error"]) for u in report["uncompared"]]

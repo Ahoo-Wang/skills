@@ -194,7 +194,7 @@ class Inside(test_dashboard.Board):
     def test_every_new_receipt_is_news(self):
         newest = lambda: self.call("read_live")["structuredContent"]["newest_receipt_ns"]
         seen = [newest()]
-        for more in (self.review, self.ship, lambda: self.ok("main-broken", "arm", "--reason", sup.REASON)):
+        for more in (self.review, self.ship, lambda: self.past_consent("granted")):
             more()
             seen.append(newest())
         self.assertIsNone(seen[0])

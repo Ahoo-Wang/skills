@@ -33,11 +33,10 @@ Nobody needs this file. It changes a default, and may hold as little as this:
 | `host.enabled`, `host.family` | `true`, `gemini` | the critic of the host, and the usual family of its models |
 | `review.run_cap` | 16 | runs of the CLI for one piece of work |
 | `review.view_max_files`, `review.view_max_total_mb` | 20000, 200 | how large a snapshot may be |
-| `gate.max_concurrent` | 3 | host-wide OS `flock` slots for concurrent `gate` runs (1..32) |
 | `host_aliases` | | names of ssh hosts, and what they stand for |
 
-- An older file may also hold `mode`, `attended`, `gateway_base_url`, `cloud_provider` and `trusted_repo_roots`. They are let
-  be, and say nothing any more.
+- An older file may also hold `mode`, `attended`, `gateway_base_url`, `cloud_provider`, `trusted_repo_roots` and `gate`. They are
+  let be, and say nothing any more.
 - `view_max_total_mb` counts what is written into a snapshot: the files, the changed ones as they were before, the patches,
   and what goes along. A binary file, or one of more than 5 MB, is named and not copied, so it does not count. With more the
   CLI exits 64 with `snapshot_too_large`, before a model has seen anything.

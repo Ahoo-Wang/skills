@@ -20,10 +20,10 @@ OK, CHANGES, HELD, CAPPED, NO_REVIEWER, USAGE, BACKEND, INVALID, CONFIG, TIMEOUT
 # code: (exit, outcome in the DONE line, whether the same command may be tried again)
 CODES: dict = {}
 for _exit, _outcome, _again, _names in (
-    (HELD, "held", False, "corrupt_receipt active_review_in_flight main_broken open_blocking partial_review review_missing "
-     "second_family_missing coverage_gap gates_missing rework_cap architect_missing pre_disclosure_secret confirmation_required worktree_dirty retro_anomaly"),
+    (HELD, "held", False, "corrupt_receipt active_review_in_flight open_blocking partial_review review_missing second_family_missing "
+     "coverage_gap rework_cap architect_missing pre_disclosure_secret confirmation_required worktree_dirty retro_anomaly"),
     (HELD, "scope_violation", False, "scope_violation"),
-    (HELD, "failed", False, "gate_failed merge_conflict gate_spawn_failed"),
+    (HELD, "failed", False, "merge_conflict"),
     (CAPPED, "refused", False, "run_cap continuation_cap"),
     (NO_REVIEWER, "refused", False, "independent_reviewer_unavailable"),
     (USAGE, "refused", False, "usage author_missing empty_change repo_shallow repo_replaced ambiguous_merge_base "
@@ -32,7 +32,7 @@ for _exit, _outcome, _again, _names in (
     (BACKEND, "failed", True, "api_error rate_limited state_locked"),
     (INVALID, "failed", True, "schema_invalid token_mismatch unread_files no_result interrupted"),
     (INVALID, "failed", False, "model_mismatch model_unconfirmed effort_mismatch isolation_violation refused_by_model "
-     "budget_exhausted unsafe_tree gate_mutated_tree cleanup_unconfirmed internal"),
+     "budget_exhausted unsafe_tree cleanup_unconfirmed internal"),
     (CONFIG, "refused", False, "config_invalid repo_config_invalid auth_required consent_revoked"),
     (TIMEOUT, "timeout", True, "timeout idle_timeout"),
 ):

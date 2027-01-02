@@ -200,8 +200,6 @@ class CodexEndToEnd(CodexCase):
         # High-risk change: codex alone cannot satisfy first_votes (requires tool_exact),
         # but Claude + Codex satisfy first_votes + second_votes!
         self.commit("ci", {".github/workflows/ci.yml": "name: ci\n"})
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
-        self.ok("gate", "--id", "unit", "--merged")
         self.ok(*CODEX_REVIEW)
         holds = [h["code"] for h in self.ok("verify", "--json", code=20).result()["holds"]]
         self.assertIn("review_missing", holds)
@@ -463,7 +461,6 @@ class CodexEndToEnd(CodexCase):
 class CodexDelta(CodexCase):
     """On high risk a delta run of Codex does for its next blind one, however much has changed since the last of these."""
 
-    base_files = dict(RepoCase.base_files, **{".cofleet.json": '{"schema_version":1,"gates":{"unit":{"argv":["true"]}}}'})
     change = {".github/workflows/ci.yml": "on: push\n", "src/app.py": "def one():\n    return 2\n"}
     fix = {"src/app.py": "def one():\n    return 3\n"}  # two production lines
     FOUND = {"verdict": "changes_requested", "findings": [finding(file="src/app.py")]}
@@ -487,7 +484,6 @@ class CodexDelta(CodexCase):
         self.ok(*CODEX_REVIEW)
         self.commit("fix", self.fix)
         self.assertEqual(self.ok(*CLAUDE_REVIEW, "--delta").done["outcome"], "approved")
-        self.ok("gate")
         return self.receipts().of("review")
 
     def test_a_delta_run_of_each(self):
@@ -524,7 +520,6 @@ class CodexDelta(CodexCase):
         self.ok(*CLAUDE_REVIEW)
         self.ok(*CODEX_REVIEW, "--delta")
         delta = self.last()
-        self.ok("gate")
         out = self.ok("verify").out
         self.assertIn(self.note("second_vote", delta, anchor), out)
         self.assertNotIn("first_vote: ", out)
@@ -539,7 +534,6 @@ class CodexDelta(CodexCase):
         self.fake_codex()
         for review_by in (CLAUDE_REVIEW, CODEX_REVIEW):
             self.assertEqual(self.ok(*review_by, "--delta").done["outcome"], "approved")
-        self.ok("gate")
         out = self.ok("verify").out
         for slot in ("first_vote", "second_vote"):
             self.assertIn("\nnote:   %s: delta run " % slot, out)
@@ -551,7 +545,6 @@ class CodexDelta(CodexCase):
         self.commit("fix", self.fix)
         self.ok(*CLAUDE_REVIEW, "--delta")
         self.assertEqual(self.ok(*CODEX_REVIEW, "--delta", code=64).error, "nothing_to_recheck")
-        self.ok("gate")
         self.ok(*CODEX_REVIEW)
         out = self.ok("verify").out
         self.assertIn("\nnote:   first_vote: delta run ", out, "its blind run is the second vote")
