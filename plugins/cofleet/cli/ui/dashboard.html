@@ -358,6 +358,7 @@ function lasting(sec) {
 const runsNow = () => (!state.dash ? [] : (state.live && state.live.generated_ns > state.dash.generated_ns ? state.live.runs : state.dash.live.runs));
 
 /** Why the dashboard does not show all that there is. */
+const isFormer = () => "gate_runs" in state.evidence; // pre-update servers count gates among runs, so their warnings cannot be relied on
 function gapsOf(dash) {
   const left = dash.unscanned_branches;
   return [
@@ -365,6 +366,7 @@ function gapsOf(dash) {
     ...dash.corrupt_receipts.map((text) => `Unreadable receipt: ${text}`),
     ...dash.lanes.filter((lane) => lane.error).map((lane) => `${nameOf(lane)} could not be examined (${lane.error}).`),
     ...(left ? [`${plural(left, "more branch", "more branches")} without a worktree, not examined.`] : []),
+    ...(isFormer() ? ["Warnings are not shown: this dashboard server is from before an update. Restart it, or run cofleet.py retro."] : []),
   ];
 }
 
@@ -689,23 +691,12 @@ function numbers() {
   return el("dl", "numbers", rows.flatMap(([name, value]) => [el("dt", "", name), el("dd", "", value)]));
 }
 
-const RETIRED_ALERTS = new Set(["gate_fail_rate", "gate_spawn_failed", "gate_mutated_tree", "recurring_gate_escape", "waiver_rate_gates_missing"]);
-function warningOf(one, legacy) {
-  if (RETIRED_ALERTS.has(one.code)) return null;
-  if (one.code === "timeout_rate" && legacy) {
-    if (!one.by_kind || typeof one.by_kind !== "object") return { severity: one.severity, text: "timeout_rate unavailable until server restarts" };
-    const kept = Object.entries(one.by_kind).filter(([kind, n]) => kind !== "gate" && n > 0).map(([kind, n]) => `${kind}=${n}`);
-    return kept.length ? { severity: one.severity, text: `timeout_rate (${kept.join(", ")})` } : null;
-  }
-  return { severity: one.severity, text: one.message || words(one.code) };
-}
 function health() {
-  const { dash, evidence } = state, open = openFindings(dash), gaps = gapsOf(dash), legacy = "gate_runs" in evidence;
-  const warnings = dash.health.anomalies.map((one) => warningOf(one, legacy)).filter(Boolean);
+  const { dash } = state, open = openFindings(dash), gaps = gapsOf(dash), warnings = isFormer() ? [] : dash.health.anomalies;
   const part = (title, items) => items.length > 0 && el("div", "part", [el("h3", "", title), list("lines", items)]);
   return section("Evidence and health", null, [
     numbers(), part(`Open blocking findings (${open.length})`, open.map(findingLine)),
-    part("Warnings", warnings.map((one) => el("li", "", [badge(one.severity, one.severity === "critical" ? "danger" : "warning"), el("span", "", ` ${one.text}`)]))),
+    part("Warnings", warnings.map((one) => el("li", "", [badge(one.severity, one.severity === "critical" ? "danger" : "warning"), el("span", "", ` ${one.message || words(one.code)}`)]))),
     part(`Gaps (${gaps.length})`, gaps.map((text) => el("li", "", text))),
   ]);
 }
