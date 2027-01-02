@@ -650,13 +650,17 @@ def _uncleaned_violations(repo: gitio.Repo, ledger: receipts.Ledger, contract: w
     return sorted(dirty)
 
 
-def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contract: work_ops.Contract) -> dict:
-    """The worktree as it was before a run that did not end cleanly. What it did, by git and by its events, has to pass as that of any other."""
-    rid, pgid = orphan["run_id"], orphan.get("pgid")
-    record = work_ops.work_run_path(store, rid)
+def _require_stopped(store: receipts.Store, orphan: dict) -> str:
+    rid, pgid, record = orphan["run_id"], orphan.get("pgid"), work_ops.work_run_path(store, orphan["run_id"])
     if claude_backend._is_count(pgid) and proc.group_alive(pgid):  # it still writes, so nothing that is looked at now would hold
         raise SwarmError("state_locked", "previous implement run %s child process group %d is still running; wait for it or end it, or delete %s when "
                          "that is another program by now" % (rid, pgid, record))
+    return ", and what %s started may still be running, so end that first" % rid if orphan.get("cleanup", "confirmed") != "confirmed" else ""
+
+
+def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contract: work_ops.Contract) -> dict:
+    """The worktree as it was before a run that did not end cleanly. What it did, by git and by its events, has to pass as that of any other."""
+    rid, record, loose = orphan["run_id"], work_ops.work_run_path(store, orphan["run_id"]), _require_stopped(store, orphan)
     before = {path: tuple(mark) for path, mark in orphan["pre_state"].items()}
     log, tools = store.log_path(rid), frozenset(IMPLEMENT_TOOLS)
     seen = _read_work_stream(log, repo.root, tools) if os.path.isfile(log) else _WorkStream(repo.root, tools)
@@ -664,9 +668,17 @@ def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contrac
     unconfined = [] if orphan.get("restricted") is True else [("isolation_violation", "it started without --restricted")]
     problems = unconfined + _isolation_problems(seen, False) + work_ops.crashed_scope(orphan, touched, contract)
     if problems:
-        raise SwarmError(problems[0][0], "implement run %s did not end cleanly (%s); inspect the worktree, then delete %s to go on without that run" % (
-            rid, "; ".join(text for _, text in problems), record))
+        raise SwarmError(problems[0][0], "implement run %s did not end cleanly (%s)%s; inspect the worktree, then delete %s to go on without that run" % (
+            rid, "; ".join(text for _, text in problems), loose, record))
     return before
+
+
+def _refuse_unconfined_resume(store: receipts.Store, runs: list, resume_session: str | None) -> None:
+    unconfined = [r for r in runs if resume_session and r.get("restricted") is not True and r.get("session_id") == resume_session]
+    if unconfined:  # of any worktree: check live groups first, then refuse continuing what ran without confinement
+        notes = [note for r in unconfined for note in (_require_stopped(store, r),) if note]
+        raise SwarmError("isolation_violation", "cannot continue session %s: implement run %s used it without --restricted and did not end cleanly%s; "
+                         "begin anew without --continue-run" % (resume_session, unconfined[-1]["run_id"], notes[-1] if notes else ""))
 
 
 def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state: dict, contract: work_ops.Contract, recover_crashed: bool,
@@ -679,12 +691,9 @@ def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state:
     if corrupt:
         raise SwarmError("corrupt_receipt", "%s; make sure that no implement run goes on, and inspect the worktrees. Then make readable what may not be "
                          "read, or delete a single record that is broken, but never the whole folder" % "; ".join(corrupt))
-    unconfined = {run.get("session_id"): run["run_id"] for run in runs if run.get("restricted") is not True}
-    if resume_session in unconfined.keys() - {None}:  # of any worktree: what that run has read goes along with its session
-        raise SwarmError("isolation_violation", "cannot continue session %s: implement run %s used it without --restricted and did not end cleanly; "
-                         "begin anew without --continue-run" % (resume_session, unconfined[resume_session]))
     orphans = sorted((run for run in runs if run["worktree_id"] == _worktree_id(repo.root)), key=lambda run: run.get("started_ns", 0))
     states = [_state_before(repo, store, orphan, contract) for orphan in orphans]
+    _refuse_unconfined_resume(store, runs, resume_session)
     loose = [run["run_id"] for run in orphans if run.get("cleanup", "confirmed") != "confirmed"]  # a run that crashed says nothing of it
     if orphans and (pre_state or loose) and not recover_crashed:
         raise SwarmError("worktree_dirty", "previous implement run %s did not end cleanly (session_id=%s)%s; inspect/clean the worktree or rerun with "

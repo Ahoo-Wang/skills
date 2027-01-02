@@ -2580,6 +2580,49 @@ class NativeConfinementTests(sup.RepoCase):
         os.unlink(rec_path)
         self.ok("implement", "--contract", contract, "--prompt", prompt)
 
+    def test_legacy_recovery_checks_live_group_and_unconfirmed_cleanup_before_deletion_advice(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        prompt = self.put("p-leg-live.md", "Work.\n")
+        contract = self.put("c-leg-live.json", json.dumps({"allowed_paths": ["src/"]}))
+        store = receipts.Store(sup.REPO_ID)
+
+        self.fake_work_claude(session_id="sess-leg-live", writes={"src/app.py": "x = 1\n"}, sleep=5)
+        timed = self.swarm("implement", "--contract", contract, "--prompt", prompt, COFLEET_TEST_TIMEOUT="3")
+        self.assertEqual(timed.code, 124, str(timed))
+        prev_id = self.receipts().of("implement")[-1]["id"]
+        self.git("checkout", "--", "src/app.py")
+
+        wt2 = os.path.join(self.tmp, "wt-leg-live-2")
+        self.git("worktree", "add", "-q", "-b", "feat/leg-live2", wt2, "main")
+        self.fake_work_claude(writes={"src/app.py": "x = 2\n"})
+
+        live = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(lambda: (live.kill(), live.wait()))
+        legacy_id = "i-legacylive000001"
+        base_rec = {
+            "schema_version": 1, "run_id": legacy_id, "worktree_id": work._worktree_id(self.repo),
+            "worktree_path": os.path.realpath(self.repo), "contract_sha256": work_ops.load_contract(contract)[0].digest,
+            "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
+            "pre_state": {}, "session_id": "sess-leg-live", "started_ns": 1000, "pgid": live.pid,
+        }
+        rec_path = work_ops.save_work_run(store, legacy_id, base_rec)
+
+        for extra in ((), ("--recover-crashed",), ("--continue-run", prev_id), ("--continue-run", prev_id, "-C", wt2)):
+            locked = self.swarm("implement", "--contract", contract, "--prompt", prompt, *extra)
+            self.assertEqual((locked.code, locked.error), (69, "state_locked"), (extra, str(locked)))
+            self.assertIn("child process group %d is still running" % live.pid, locked.err)
+            self.assertTrue(os.path.isfile(rec_path), extra)
+
+        live.kill()
+        live.wait()
+        work_ops.save_work_run(store, legacy_id, dict(base_rec, cleanup="unconfirmed"))
+        for extra in ((), ("--recover-crashed",), ("--continue-run", prev_id), ("--continue-run", prev_id, "-C", wt2)):
+            refused = self.swarm("implement", "--contract", contract, "--prompt", prompt, *extra)
+            self.assertEqual((refused.code, refused.error), (70, "isolation_violation"), (extra, str(refused)))
+            self.assertIn("may still be running, so end that first", refused.err, (extra, refused.err))
+            self.assertTrue(os.path.isfile(rec_path), extra)
+
 
 if __name__ == "__main__":
     unittest.main()
