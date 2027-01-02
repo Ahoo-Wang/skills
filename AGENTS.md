@@ -159,8 +159,7 @@ and `assets/logo.svg` of every plugin, both marketplaces, the table between the
 skill or manifest kept here, read [scripts/AGENTS.md](scripts/AGENTS.md)**: it
 opens with `cofleet`'s top-level spec, followed by how each file is derived,
 what of a skill the site shows, when the site is published, and what `check`
-wants of a skill and of a manifest. For general design and bug-fix standards
-across all tools (when CoFleet is not active), follow
+wants of a skill and of a manifest. Outside CoFleet, follow
 [engineering-standards](plugins/ahoo-agent-skills/skills/engineering-standards/SKILL.md).
 
 A mirrored skill with `hooks`, `allowed-tools`, a command that runs on loading,

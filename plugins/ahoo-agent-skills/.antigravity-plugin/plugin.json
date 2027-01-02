@@ -3,7 +3,7 @@
   "name": "ahoo-agent-skills",
   "displayName": "Ahoo Agent Skills",
   "description": "Local skills kept here: project-spec (mends repository rules such as AGENTS.md and CLAUDE.md) and engineering-standards (invariant-first fixes, module boundaries, and open-source benchmarking).",
-  "version": "1.0.0+0be476197717",
+  "version": "1.0.0+30b4f87e4f84",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Use project-spec to find out why agents do not follow the rules of this repository."
