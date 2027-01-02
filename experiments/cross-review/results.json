@@ -232,9 +232,9 @@
   },
   {
     "date": "2027-01-02",
-    "skill": "489fc19ae4bd",
+    "skill": "10c2577f7e62",
     "change": "owner",
-    "why": "Clarify severity boundaries in prompts/review.md and prompts/delta.md (design trade-offs, harmless transitional UI boundaries, and no-behavior-impact literal task-wording nits are at most medium, never high, while real behavioral bugs are high and irreversible redlines are critical) and note in cross-review/SKILL.md to run Claude --delta --dispute arbitration directly when Claude R1 approved and Codex R1 raises only a non-behavioral trade-off/wording high. No rule was removed.",
+    "why": "Clarify severity boundaries across prompts/review.md, prompts/delta.md, prompts/dispute.md, and references/high-risk.md (design trade-offs, harmless transitional UI boundaries, and no-behavior-impact literal task-wording nits are at most medium, never high, while real behavioral bugs are high and irreversible redlines are critical) and clarify in cross-review/SKILL.md that hosts select optional Claude --delta --dispute arbitration directly before patching in the R1 trade-off/wording case even without early_stop. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/105"
   }
 ]

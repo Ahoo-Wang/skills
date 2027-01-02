@@ -106,7 +106,8 @@ deleted rule or the receipts proving what breaks without it.
    Each vote is waived by itself. Risk follows what nobody can take back
    (`risk.py` and each repository's `.cofleet.json` `high_risk_paths`: CI,
    build, locks, infrastructure, hooks, schemas, migrations, persistence,
-   security — excluding read-only UI, docs, and internal scripts), and never
+   security, and normative/shipping scripts — excluding read-only UI and
+   non-normative docs), and never
    the size of a change. Remote branch protection Required Checks hold the test
    redline and unlock zero-click `ship --auto-merge` on green CI. When Claude
    refused the tree
@@ -250,7 +251,8 @@ deleted rule or the receipts proving what breaks without it.
    begins with the other, and changes no version.
    **Discipline of Restraint:** hold a 10-PR freeze after structural changes to
    CoFleet, evaluate every 10 merged PRs via `retro --global` against the five
-   North Star metrics (`first_push_green_rate >= 85%`, `escaped_defect = 0`,
+   North Star metrics (`first_push_green_rate >= 85%` freeze floor toward the
+   `>= 95%` long-term target, `escaped_defect = 0`,
    `waivers_per_merged_pr -> 0`, throughput, per-PR cost), and tighten rules
    only for defects proven at least twice in immutable receipts.
 

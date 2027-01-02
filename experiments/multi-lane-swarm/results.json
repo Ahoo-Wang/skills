@@ -148,9 +148,9 @@
   },
   {
     "date": "2027-01-02",
-    "skill": "a0e2e64ed3bc",
+    "skill": "93ecaa84740f",
     "change": "owner",
-    "why": "Align multi-lane-swarm/SKILL.md with the top-level human-agent responsibility split in scripts/AGENTS.md: remove the micro-management Round 2 coordinator approval wait so workers progress through R2/R3 autonomously, and switch models autonomously on low quota without prompting the user. Rules removed on purpose: pausing workers at Round 2 for coordinator sign-off and prompting the user before low-quota model switches.",
+    "why": "Align multi-lane-swarm/SKILL.md (including the mandatory worker brief) with the top-level human-agent responsibility split in scripts/AGENTS.md: remove the micro-management Round 2 coordinator check-in so workers progress through R2/R3 autonomously, and switch models autonomously on low quota without prompting the user. Rules removed on purpose: pausing workers at Round 2 for coordinator sign-off and prompting the user before low-quota model switches.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/105"
   }
 ]

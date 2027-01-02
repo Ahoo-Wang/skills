@@ -64,8 +64,8 @@ Assign **one worker per PR end-to-end** (branch, worktree, design/implement, tes
 ```text
 Lane: <PR/task> | Base: <base-ref> | Own: <allowed_paths> | Forbidden: <hotspots>
 CLI:  python3 -B -I /abs/path/to/cofleet/cli/cofleet.py
-Loop: Pass `--base <base-ref>` on every call of `verify --json` (`next_actions`), `review`, `ship`. Run targeted tests while mending; run the repo's build and full tests on the final commit yourself: `verify` exit 0 means reviewed, not tested.
-Escalate: @coordinator for `blind-critic`, `waive`, `ship` slot, Round 2 check-in, or blockers (switch `--base` only when coordinator confirms parent merged).
+Loop: Pass `--base <base-ref>` on every call of `verify --json` (`next_actions`), `review`, `ship`. Advance through R2/R3 autonomously (dispute wrong findings, run `architect --mode rework` on stop conditions, or patch). Run targeted tests while mending; run the repo's build and full tests on the final commit yourself: `verify` exit 0 means reviewed, not tested.
+Escalate: @coordinator for `blind-critic`, `waive`, `ship` slot, or unresolvable blockers (switch `--base` only when coordinator confirms parent merged).
 Rules: Never `git stash`, never run `waive` yourself, commit WIP on your branch, freeze worktree during `implement` and test runs.
 Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
 ```

@@ -199,10 +199,11 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta
   count for `rework_cap`. No empty commit is needed. A `redesign_required` never becomes an approval in this way.
 
 **Stop early.** Dispute at once when a **blocking** finding is untouched or out of scope, and after one patch round when the
-same boundary recurs (`minor` `out_of_contract` items are exempt; never dispute them). When Claude R1 already approved the tree
-and Codex R1 raises only a design trade-off, transitional boundary, or literal task-wording `high`, run Claude
-`--delta --dispute` arbitration directly rather than patching for Codex. `next_actions` then puts `run_dispute_round`
-(`early_stop`) before `fix_findings`, avoiding three rounds of patches against a non-finding.
+same boundary recurs (`minor` `out_of_contract` items are exempt; never dispute them): for untouched and repeated cases,
+`next_actions` puts `run_dispute_round` (`early_stop`) before `fix_findings`, avoiding three rounds of patches against a
+non-finding. Separately, when Claude R1 already approved the tree and Codex R1 raises only a design trade-off, transitional
+boundary, or literal task-wording `high`, choose the optional Claude `--delta --dispute` arbitration directly before patching
+even when `next_actions` does not mark `early_stop`.
 
 ### When mending does not end
 

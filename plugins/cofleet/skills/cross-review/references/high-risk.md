@@ -163,9 +163,10 @@ A delta run and a blind one may go on at the same time for one tree. A second on
 | `minor` | holds nothing | holds nothing |
 
 The severity follows the impact. What nobody can take back is `critical`, also when it is only suspected: lost or corrupted data, a
-way around security, authentication or authorization, a leaked secret, a breach of isolation. Every other defect is at most `high`,
-and so is a trade-off of the design. The word of the reviewer counts: the CLI cannot see whether a `high` one should have been
-`critical`, so look at each `arbitrated` note yourself.
+way around security, authentication or authorization, a leaked secret, a breach of isolation. Real behavioral defects are `high`;
+intentional design trade-offs, harmless transitional UI boundaries, and no-behavior-impact wording nits are at most `medium`. The
+word of the reviewer counts: the CLI cannot see whether a `high` one should have been `critical`, so look at each `arbitrated` note
+yourself.
 
 `verify` lists advice as `advisory: medium, <evidence>: …`, for as long as the tree or the file is as it was. No delta run is
 asked about `medium` findings (including legacy receipts written before `medium` became advisory).

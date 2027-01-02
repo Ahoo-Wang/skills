@@ -147,7 +147,9 @@ class GateRemovalTests(RepoCase):
         with open(os.path.join(ROOT, ".cofleet.json"), encoding="utf-8") as handle:
             cfg = json.load(handle)
         self.assertNotIn("gates", cfg)
-        self.assertIn("plugins/cofleet/**", cfg["high_risk_paths"])
+        self.assertNotIn("plugins/cofleet/**", cfg["high_risk_paths"])
+        self.assertIn("plugins/cofleet/cli/schemas/**", cfg["high_risk_paths"])
+        self.assertIn("plugins/cofleet/cli/cofleet/policy.py", cfg["high_risk_paths"])
 
     def test_living_docs_drop_gate_and_main_broken_terms(self):
         targets = [os.path.join(ROOT, "scripts", "AGENTS.md")]
