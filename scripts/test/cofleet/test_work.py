@@ -1458,12 +1458,13 @@ class WorkTests(sup.RepoCase):
 
     def test_unread_flags_overlong_line_even_when_all_line_numbers_read(self):
         self.trust()
-        wide = self.put("wide.md", "x" * 2001 + "\n")
         prompt = self.put("p.md", "Check.\n")
-        self.fake_work_claude(pages=[["inputs/attach-1/wide.md", 1, 1]])
-        ran = self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--attach", wide, "--json")
-        self.assertEqual(ran.result()["unread_attachments"], ["attach-1/wide.md"])
-        self.assertIn("attach-1/wide.md", ran.err)
+        for idx, text in enumerate(("x" * 2001 + "\n", "x" * 1500 + "\f" + "x" * 1500 + "\n", "x" * 1500 + "\u2028" + "x" * 1500 + "\n"), 1):
+            wide = self.put("wide%d.md" % idx, text)
+            self.fake_work_claude(pages=[["inputs/attach-1/wide%d.md" % idx, 1, 1]])
+            ran = self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--attach", wide, "--json")
+            self.assertEqual(ran.result()["unread_attachments"], ["attach-1/wide%d.md" % idx], idx)
+            self.assertIn("attach-1/wide%d.md" % idx, ran.err, idx)
 
     def test_unread_replay_io_error_preserves_ok_receipt_and_skips_when_unattached(self):
         from cofleet import config, gitio, receipts, work

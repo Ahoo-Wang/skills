@@ -490,7 +490,7 @@ def _collect_architect_inputs(order: ArchitectOrder) -> dict:
 
 
 def _has_overlong_line(data: bytes) -> bool:
-    return any(len(line) > view.MAX_LINE for line in data.decode("utf-8", "replace").splitlines())
+    return any(len((line[:-1] if line.endswith(b"\r") else line).decode("utf-8", "replace")) > view.MAX_LINE for line in data.split(b"\n"))
 
 
 def _unread_attachments(log_path: str, index: backends.ViewIndex, inputs: dict) -> list:
