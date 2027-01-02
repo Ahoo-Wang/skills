@@ -71,9 +71,7 @@ def _review_pair(store, subj, *, backend="claude", mode="blind", outcome_val="ap
 
 
 def _shipped_and_outcome(store, subj, pr, *, merged=True, green=True, real_fail=0, cancelled=0, updates=0,
-                         created_ns=None, cli_version="1.0.0+v1", overlap_count=0, write_outcome=True, gates=(),
-                         merged_at="2026-12-30T05:00:00Z", final=None, note=None):
-    """`final` is the commit that was merged, when that is not the one that was shipped here."""
+                         created_ns=None, cli_version="1.0.0+v1", overlap_count=0, write_outcome=True, gates=(), note=None):
     ts = created_ns if created_ns is not None else base.now_ns()
     pid = _write_delivery(store, "shipped", subj, {
         "forge": "github", "forge_repo": "team/app", "pr_number": pr, "pr_url": "https://example.com/pr/%d" % pr,
@@ -88,9 +86,9 @@ def _shipped_and_outcome(store, subj, pr, *, merged=True, green=True, real_fail=
         _write_delivery(store, "outcome", None, {
             "source": "forge", "enrichment": False, "forge": "github", "forge_repo": "team/app",
             "pr_number": pr, "shipped_receipt_ids": [pid], "terminal_state": "merged" if merged else "closed",
-            "merged_at": merged_at if merged else None,
-            "first_ship_sha": subj["head_sha"], "final_head_sha": final or subj["head_sha"],
-            "first_ship_sha_matched": final is None and not updates, "ship_update_count": updates, "post_open_commits": updates,
+            "merged_at": "2026-12-30T05:00:00Z" if merged else None,
+            "first_ship_sha": subj["head_sha"], "final_head_sha": subj["head_sha"],
+            "first_ship_sha_matched": not updates, "ship_update_count": updates, "post_open_commits": updates,
             "ci_real_failures": real_fail, "ci_cancelled": cancelled, "first_push_green": green,
             "escaped_defect": None, "root_cause": None, "note": note,
         }, created_ns=ts + 100, cli_version=cli_version)
@@ -134,10 +132,10 @@ def _impl_receipt(store, *, session_id="s1", cost=1.0, outcome_val="ok", scope_v
     }, created_ns=ts, cli_version=cli_version)
 
 
-def _gate_receipt(store, subj, outcome_val="passed", *, gate_id="unit", duration_ms=1000, created_ns=None):
+def _gate_receipt(store, subj, outcome_val="passed", *, gate_id="unit", duration_ms=1000, cleanup="confirmed", created_ns=None):
     return _write_core(store, "gate", subj, {
         "gate_id": gate_id, "scope": "head", "authority": "base_config", "config_oid": None, "argv": ["true"], "tested_tree": subj["head_tree"],
-        "outcome": outcome_val, "child_exit": None, "timeout_sec": 1800, "duration_ms": duration_ms, "cleanup": "confirmed",
+        "outcome": outcome_val, "child_exit": None, "timeout_sec": 1800, "duration_ms": duration_ms, "cleanup": cleanup,
         "log_path": None, "log_sha256": None,
     }, created_ns=created_ns)
 
@@ -216,85 +214,48 @@ class Failures(sup.RepoCase):
         self.assertEqual((stage["runs"], stage["duration_ms_p50"]), (2, 1200))
 
     def test_which_stage_ran_out_of_time(self):
+        """Only a run of a model has a stage. A gate that failed or ran out of time is in none of these numbers."""
         for n in range(8):
             _review_pair(self.store, sup.subject(1), cost=0.1, created_ns=self.now - 9000 + n * 10)
         _gate_receipt(self.store, sup.subject(1), "failed", duration_ms=700, created_ns=self.now - 3000)
         _gate_receipt(self.store, sup.subject(1), "timeout", duration_ms=1800000, created_ns=self.now - 2000)
         report, alerts = self.evaluate()
-        self.assertEqual((report["timeout_rate"], report["stages"]["review"]["timeout_rate"]), (0.1, 0.0))
-        self.assertEqual(report["stages"]["gate"], {
-            "runs": 2, "ok_runs": 1, "non_ok_runs": 1, "timeout_runs": 1, "timeout_rate": 0.5, "duration_ms_p50": 700, "duration_ms_p95": 700,
-            "passed_runs": 0, "failed_runs": 1, "fail_rate": 0.5, "failed_duration_ms": 1800700})
-        self.assertNotIn("passed_runs", report["stages"]["review"])
+        self.assertEqual((report["timeout_rate"], report["safety_window_runs"], alerts, report["recommendations"]), (0.0, 8, {}, []))
+        self.assertEqual(list(report["stages"]), ["architect", "implement", "review"])
+        self.assertEqual(report["stages"]["review"], {
+            "runs": 8, "ok_runs": 8, "non_ok_runs": 0, "timeout_runs": 0, "timeout_rate": 0.0, "duration_ms_p50": 1000, "duration_ms_p95": 1000})
         self.assertEqual((report["stages"]["architect"]["runs"], report["stages"]["architect"]["timeout_rate"]), (0, None))
-        self.assertEqual(list(alerts), ["timeout_rate"])
-        self.assertEqual((alerts["timeout_rate"]["by_kind"], alerts["timeout_rate"]["message"]),
-                         ({"gate": 1}, "timeout_rate 10.0% exceeds 5% (1/10; gate=1)"))
-        [tip] = report["recommendations"]
-        self.assertIn("gate timeout_sec", tip)
-        self.assertNotIn("--continue-run", tip)
         human = retro.render(report)
-        self.assertIn("\nstages:     timeout_rate=0.1\n", human)
-        self.assertIn("\nstage[gate]: runs=2 non_ok=1 timeouts=1 timeout_rate=0.5 p50=700ms p95=700ms passed=0 failed=1 fail_rate=0.5 fail_time=30.0m\n", human)
-        self.assertNotIn("stage[architect]", human)
+        self.assertIn("\nstages:     timeout_rate=0.0\n", human)
+        self.assertIn("\nstage[review]: runs=8 non_ok=0 timeouts=0 timeout_rate=0.0 p50=1000ms p95=1000ms\n", human)
+        for name in ("architect", "gate"):
+            self.assertNotIn("stage[%s]" % name, human)
 
         _impl_receipt(self.store, cost=None, outcome_val="timeout", created_ns=self.now - 1000)
         _review_pair(self.store, sup.subject(1), outcome_val="timeout", cost=None, created_ns=self.now - 500)
         report, alerts = self.evaluate()
-        self.assertEqual(alerts["timeout_rate"]["by_kind"], {"gate": 1, "implement": 1, "review": 1})
-        for tip, word in zip(report["recommendations"], ("gate --timeout", "--continue-run", "review/architect --timeout")):
+        self.assertEqual((report["timeout_rate"], list(alerts)), (0.2, ["timeout_rate"]))
+        self.assertEqual((alerts["timeout_rate"]["by_kind"], alerts["timeout_rate"]["message"]),
+                         ({"implement": 1, "review": 1}, "timeout_rate 20.0% exceeds 5% (2/10; implement=1, review=1)"))
+        self.assertEqual(len(report["recommendations"]), 2)
+        for tip, word in zip(report["recommendations"], ("--continue-run", "review/architect --timeout")):
             self.assertIn(word, tip)
         self.assertEqual(len(retro._recommendations([{"code": "timeout_rate"}])), 1, "also when nobody says which")
 
-    def test_a_gate_that_never_got_to_an_answer(self):
-        for n, ending in enumerate(("passed", "failed", "spawn_failed", "conflict", "mutated", "interrupted")):
-            _gate_receipt(self.store, sup.subject(1), ending, created_ns=self.now - 3000 + n * 10)
-        report, alerts = self.evaluate()
-        gate = report["stages"]["gate"]
-        self.assertEqual((gate["runs"], gate["ok_runs"], gate["non_ok_runs"]), (6, 2, 4))
-        self.assertEqual((gate["passed_runs"], gate["failed_runs"], gate["fail_rate"]), (1, 1, 0.1667), "an answer is not yet the one that is wanted")
-        self.assertIn("gate_spawn_failed", alerts)
-        self.assertIn("unit=1", alerts["gate_spawn_failed"]["message"])
-        self.assertTrue(any("PATH" in tip for tip in report["recommendations"]))
-
-    def test_high_gate_fail_rate_alerts_per_repo_and_respects_redact(self):
-        # Below sample threshold (4/4 failed) -> no gate_fail_rate alert yet.
-        for n in range(4):
-            _gate_receipt(self.store, sup.subject(1), "failed", gate_id="gradle-test", duration_ms=120000, created_ns=self.now - 9000 + n * 10)
-        self.assertNotIn("gate_fail_rate", self.evaluate()[1])
-        # 5th run makes 4/5 = 80% > 30% -> triggers with wasted time and top failing gate_id.
-        _gate_receipt(self.store, sup.subject(1), "passed", gate_id="gradle-test", duration_ms=60000, created_ns=self.now - 8000)
-        report, alerts = self.evaluate()
-        self.assertIn("gate_fail_rate", alerts)
-        alert = alerts["gate_fail_rate"]
-        self.assertEqual((alert["value"], alert["count"], alert["runs"], alert["wasted_ms"], alert["by_gate"]),
-                         (0.8, 4, 5, 480000, {"gradle-test": 4}))
-        self.assertIn("8.0m wasted; gradle-test=4", alert["message"])
-        self.assertTrue(any("gate.max_concurrent" in tip for tip in report["recommendations"]))
-        # Global mode: a healthy second repo (20/20 passed) must NOT mask the failing repo, and --redact hashes both repo_id and gate_id.
-        _gate_receipt(self.store, sup.subject(1), "spawn_failed", gate_id="secret-gate", created_ns=self.now - 7000)
-        healthy = receipts.Store("git.example.com/team/healthy")
-        for n in range(20):
-            _gate_receipt(healthy, sup.subject(1), "passed", gate_id="unit", created_ns=self.now - 5000 + n * 10)
-        # Surrogate-escaped non-UTF-8 repo_id must hash cleanly under --redact without raising UnicodeEncodeError.
-        weird_rid = "git.example.com/team/repo-\udcff"
-        weird = receipts.Store(weird_rid)
-        for n in range(5):
-            _gate_receipt(weird, sup.subject(1), "failed", gate_id="weird-gate", created_ns=self.now - 4000 + n * 10)
-        glob = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True), now_ns=self.now)
-        g_alerts = [a for a in glob["anomalies"] if a["code"] == "gate_fail_rate"]
-        self.assertEqual([a["repo"] for a in g_alerts], sorted([sup.REPO_ID, weird_rid]))
-        redacted = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True, redact=True), now_ns=self.now)
-        r_fail = [a for a in redacted["anomalies"] if a["code"] == "gate_fail_rate"]
-        self.assertEqual(len(r_fail), 2)
-        for alert in r_fail:
-            self.assertTrue(alert["repo"].startswith("repo:"), alert)
-            self.assertNotIn("gradle-test", alert["message"])
-            self.assertNotIn("weird-gate", alert["message"])
-            self.assertTrue(all(k.startswith("gate:") for k in alert["by_gate"]), alert)
-        [r_spawn] = [a for a in redacted["anomalies"] if a["code"] == "gate_spawn_failed"]
-        self.assertNotIn("secret-gate", r_spawn["message"])
-        self.assertTrue(all(k.startswith("gate:") for k in r_spawn["by_gate"]), r_spawn)
+    def test_what_was_written_of_gates_still_loads_and_warns_of_nothing(self):
+        """Every way in which a gate has ever ended, a target that was broken, and a gate that the user has let go."""
+        about = sup.subject(1)
+        for n, ending in enumerate(("passed", "failed", "timeout", "conflict", "mutated", "spawn_failed", "interrupted")):
+            _gate_receipt(self.store, about, ending, gate_id="secret-gate", cleanup="unconfirmed", created_ns=self.now - 3000 + n * 10)
+        _write_core(self.store, "main_broken", None, {"action": "armed", "target_ref": about["target_ref"], "reason": sup.REASON}, created_ns=self.now - 2000)
+        _waiver(self.store, about, "gates_missing", created_ns=self.now - 1000)
+        self.assertEqual([len(self.receipts().of(kind)) for kind in ("gate", "main_broken", "waiver")], [7, 1, 1])
+        for options in ({}, {"all_repos": True}, {"all_repos": True, "redact": True}):
+            report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True, **options), now_ns=self.now)
+            self.assertEqual((report["anomalies"], report["recommendations"], report["corrupt_receipts"], report["safety_window_runs"]), ([], [], 0, 0), options)
+            self.assertEqual(report["convergence"]["waiver_counts_by_hold"], {"gates_missing": 1}, "that the user had to do it is not forgotten")
+            self.assertNotIn("secret-gate", json.dumps(report) + retro.render(report))
+        self.ok("retro", "--strict", "--json")
 
 
 class RetroTests(sup.RepoCase):
@@ -743,18 +704,19 @@ class Honest(sup.RepoCase):
             "waiver_rate_by_hold": {"coverage_gap": 0.25, "gates_missing": 0.25, "run_cap": 0.25}, "confirmation_methods": {"hook": 2, "tty": 1}})
         self.assertEqual([code for code in self.alerts() if code.startswith("waiver_rate")], [], "one of four pieces of work says nothing yet")
         self.ship(5)
-        found = self.alerts()
-        self.assertEqual(sorted(code for code in found if code.startswith("waiver_rate")), ["waiver_rate_coverage_gap", "waiver_rate_gates_missing"])
-        self.assertEqual(found["waiver_rate_gates_missing"]["message"], "gates_missing waiver rate 20.0% exceeds 15% (n=5)")
+        found, friction = self.alerts(), self.evaluate()["convergence"]
+        self.assertEqual([code for code in found if code.startswith("waiver_rate")], ["waiver_rate_coverage_gap"])
+        self.assertEqual(found["waiver_rate_coverage_gap"]["message"], "coverage_gap waiver rate 20.0% exceeds 15% (n=5)")
+        self.assertEqual((friction["waiver_counts_by_hold"]["gates_missing"], friction["waiver_rate_by_hold"]["gates_missing"]), (1, 0.2), "it is counted all the same")
 
     def test_what_was_waived_and_never_reviewed_is_one_more_piece_of_work(self):
         for n in range(4):
             _review_pair(self.store, sup.subject(10 + n, branch="feat/c%d" % n), cost=0.1, created_ns=self.now - 2000 + n * 10)
-        _waiver(self.store, sup.subject(20, branch="feat/w"), "gates_missing", created_ns=self.now - 1000)
+        _waiver(self.store, sup.subject(20, branch="feat/w"), "coverage_gap", created_ns=self.now - 1000)
         friction = self.evaluate()["convergence"]
-        self.assertEqual((friction["waiver_sample"], friction["waiver_rate_by_hold"]), (5, {"gates_missing": 0.2}))
-        self.assertEqual(self.alerts()["waiver_rate_gates_missing"]["message"], "gates_missing waiver rate 20.0% exceeds 15% (n=5)")
-        _waiver(self.store, sup.subject(10, branch="feat/c0"), "gates_missing", created_ns=self.now - 900)
+        self.assertEqual((friction["waiver_sample"], friction["waiver_rate_by_hold"]), (5, {"coverage_gap": 0.2}))
+        self.assertEqual(self.alerts()["waiver_rate_coverage_gap"]["message"], "coverage_gap waiver rate 20.0% exceeds 15% (n=5)")
+        _waiver(self.store, sup.subject(10, branch="feat/c0"), "coverage_gap", created_ns=self.now - 900)
         self.assertEqual(self.evaluate()["convergence"]["waiver_sample"], 5, "that one was reviewed too, and is counted once")
 
     def hold(self, *trees, ago=9000, outcome_val="changes_requested"):
@@ -813,80 +775,22 @@ class Honest(sup.RepoCase):
         self.hold(6)
         self.assertEqual(self.rounds(since_days=1)[:2], (2, 1), "it is the sixth one that ends this work, and not the fourth")
 
-    def test_ci_finds_again_what_the_gates_here_let_pass(self):
-        gates = ["g-" + "1" * 16]
-        self.ship(1, green=False, real_fail=1, gates=gates)
-        self.ship(2, green=False, real_fail=2)
-        self.assertNotIn("recurring_gate_escape", self.alerts(), "one of the two had no gate that could have passed")
-        self.ship(3, green=False, real_fail=1, gates=gates)
+    def test_that_ci_failed_is_told_by_the_first_push_alone(self):
+        """Whether a gate had passed here before makes no difference, and both who tell of it say the same."""
+        for pr in (1, 2):
+            gate = _gate_receipt(self.store, sup.subject(1000 + pr, branch="feat/p%d" % pr), created_ns=self.now - 2 * retro.HOUR_NS + pr)
+            self.ship(pr, green=False, real_fail=1, gates=[gate], note="failed checks: unit")
         report = self.evaluate(strict=True)
-        [alert] = [alert for alert in report["anomalies"] if alert["code"] == "recurring_gate_escape"]
-        self.assertEqual((alert["severity"], alert["count"]), ("warning", 2))
-        [tip] = [tip for tip in report["recommendations"] if "local gates" in tip]
-        self.assertIn(".cofleet.json", tip)
-        for pr in range(4, 23):
-            self.ship(pr, gates=gates)
-        self.assertNotIn("recurring_gate_escape", self.alerts(), "the first of them is not among the last 20 any more")
-
-    def test_a_check_that_has_failed_counts_while_others_go_on(self):
-        """Nobody knows yet how many failures there will be, but one that has a name is one already."""
-        gates = ["g-" + "1" * 16]
-        self.ship(1, green=None, real_fail=None, gates=gates, note="failed checks: browsers")
-        for pr, note in ((2, None), (3, "checks are pending")):
-            self.ship(pr, green=None, real_fail=None, gates=gates, note=note)
-        self.ship(4, gates=gates, note="failed checks: flaky")
-        self.assertNotIn("recurring_gate_escape", self.alerts(), "of the others nothing says that anything has failed, or the count says that nothing has")
-        self.ship(5, green=None, real_fail=None, gates=gates, note="failed checks: lint, unit")
-        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2)
-
-    def test_the_last_merged_are_told_by_when_they_were_merged(self):
-        """A sync asks about the PRs in the order in which they were shipped, and about some of them late."""
-        gates = ["g-" + "1" * 16]
-        for pr in (1, 2):
-            self.ship(pr, green=False, real_fail=1, gates=gates, merged_at="2026-12-30T0%d:00:00+08:00" % pr)
-        for pr in range(3, 23):
-            self.ship(pr, gates=gates, merged_at="2026-12-29T01:%02d:00Z" % pr)
-        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2, "both were merged after all of the others, and asked about first")
-        for pr in range(23, 43):
-            self.ship(pr, ago=2 * retro.HOUR_NS, gates=gates, merged_at="2026-12-30T05:%02d:00.5Z" % pr)
-        self.assertNotIn("recurring_gate_escape", self.alerts(), "20 came later, of which we have learnt before")
-
-    def test_a_gate_speaks_for_its_own_commit_alone(self):
-        gates = ["g-" + "1" * 16]
-        for pr in (1, 2, 3):
-            self.ship(pr, green=False, real_fail=1, gates=gates, final=sup.oid(9000 + pr))
-        self.assertNotIn("recurring_gate_escape", self.alerts(), "what was merged is another commit, for which no gate has run here")
-        for pr in (1, 2):
-            about = sup.subject(8000 + pr, head=9000 + pr, branch="feat/p%d" % pr)
-            _shipped_and_outcome(self.store, about, pr, write_outcome=False, created_ns=self.now - 1000 + pr, gates=gates if pr == 1 else ())
-        self.assertNotIn("recurring_gate_escape", self.alerts(), "one of the two was shipped once more without a gate")
-        self.ship(4, green=False, real_fail=1, gates=gates)
-        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2)
-
-    def test_carried_gate_receipt_does_not_count_as_final_commit_escape(self):
-        # F2: two PRs ship with only carried gate receipts from an earlier commit (head_sha != final_head_sha) -> 0 escapes.
-        for pr in (10, 11):
-            prev_subj = sup.subject(100 + pr, head=200 + pr, branch="feat/c%d" % pr)
-            final_subj = sup.subject(120 + pr, head=300 + pr, branch="feat/c%d" % pr)
-            g_id = _gate_receipt(self.store, prev_subj, gate_id="core", created_ns=self.now - 5000 + pr)
-            _shipped_and_outcome(self.store, final_subj, pr, merged=True, green=False, real_fail=1,
-                                 gates=[g_id], created_ns=self.now - 3000 + pr)
-        self.assertNotIn("recurring_gate_escape", self.alerts())
-        core, deliv = self.store.load().receipts, outcome.load_delivery(self.store).receipts
-        sum_codes = {a["code"] for a in retro.summarize(core, deliv, self.now)["anomalies"]}
-        self.assertNotIn("recurring_gate_escape", sum_codes)
-        # Mixed: two PRs that each have at least one gate executed on final_head_sha DO trigger recurring_gate_escape.
-        for pr in (12, 13):
-            prev_subj = sup.subject(140 + pr, head=400 + pr, branch="feat/m%d" % pr)
-            final_subj = sup.subject(160 + pr, head=500 + pr, branch="feat/m%d" % pr)
-            g_prev = _gate_receipt(self.store, prev_subj, gate_id="core", created_ns=self.now - 4000 + pr)
-            g_final = _gate_receipt(self.store, final_subj, gate_id="docs", created_ns=self.now - 3500 + pr)
-            _shipped_and_outcome(self.store, final_subj, pr, merged=True, green=False, real_fail=1,
-                                 gates=[g_prev, g_final], created_ns=self.now - 2000 + pr)
-        self.assertEqual(self.alerts()["recurring_gate_escape"]["count"], 2)
-        core2, deliv2 = self.store.load().receipts, outcome.load_delivery(self.store).receipts
-        sum_alerts = {a["code"]: a for a in retro.summarize(core2, deliv2, self.now)["anomalies"]}
-        self.assertEqual(sum_alerts["recurring_gate_escape"]["count"], 2)
+        core, deliv = self.receipts().receipts, outcome.load_delivery(self.store).receipts
+        self.assertEqual([one["body"]["gate_receipt_ids"] for one in deliv if one["kind"] == "shipped"], [[one["id"]] for one in core], "or the test says nothing")
+        self.assertEqual((report["anomalies"], retro.summarize(core, deliv, self.now)["anomalies"]), ([], []))
+        self.assertEqual((report["delivery"]["real_ci_failure_rate"], report["delivery"]["first_push_green_rate"]), (1.0, 0.0))
+        for pr in (3, 4, 5):
+            self.ship(pr, green=False, real_fail=1)
+        report = self.evaluate(strict=True)
+        self.assertEqual([alert["code"] for alert in report["anomalies"]], ["first_push_green_rate"])
+        [tip] = report["recommendations"]
+        self.assertIn("outcome receipt", tip)
 
     def test_what_a_sync_from_here_does_not_reach(self):
         self.ship(1, ago=2 * retro.HOUR_NS, write_outcome=False)
@@ -1209,6 +1113,14 @@ class PlaceOfRunRetro(sup.RepoCase):
         self.assertIn(status._redact_branch("feat/secret-branch"), marks)
         self.assertIn("main", marks)
 
+    def test_place_of_run_repository_that_is_no_text(self):
+        """Bytes that are no UTF-8, as git gives them, get a mark like any other name."""
+        from cofleet import status
+        weird = receipts.Store("git.example.com/team/repo-\udcff")
+        _review_pair(weird, sup.subject(1, branch="feat/a"), cost=1.0, created_ns=self.now - 1000)
+        attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(all_repos=True, redact=True), now_ns=self.now)["attribution"]
+        self.assertEqual([(row["repo"], row["usd"]) for row in attr["by_branch"]], [(status._mark("repo", weird.repo_id), 1.0)])
+
     def test_place_of_run_unreadable_record(self):
         self._arch(self.store, cost=1.0, created_ns=self.now - 1000)
         folder = os.path.join(self.store.folder, "arch-links")
@@ -1244,6 +1156,55 @@ class PlaceOfRunRetro(sup.RepoCase):
         attr = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(), now_ns=self.now)["attribution"]
         self.assertEqual(len(attr["by_branch"]), 20)
         self.assertEqual(attr["other_branches"], {"count": 5, "usd": 15.0})
+
+
+class GateTelemetryRemovedTests(sup.RepoCase):
+    now = 1_800_000_000 * 10**9
+
+    def setUp(self):
+        super().setUp()
+        self.store = receipts.Store(sup.REPO_ID)
+
+    def test_gate_receipts_do_not_enter_stages_window_or_anomalies(self):
+        subj = sup.subject(1)
+        _impl_receipt(self.store, scope_violated=True, violating=("README.md",), created_ns=self.now - 3 * retro.DAY_NS)
+        for idx in range(50):
+            _write_core(self.store, "gate", subj, {
+                "gate_id": "unit", "scope": "head", "authority": "base_config", "config_oid": None,
+                "argv": ["true"], "tested_tree": subj["head_tree"],
+                "outcome": "timeout" if idx % 2 else "failed", "child_exit": 1, "timeout_sec": 60,
+                "duration_ms": 60000, "cleanup": "confirmed", "log_path": None, "log_sha256": None,
+            }, created_ns=self.now - 5000 + idx)
+        report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=self.now)
+        self.assertEqual(sorted(report["stages"]), ["architect", "implement", "review"])
+        codes = {a["code"] for a in report["anomalies"]}
+        self.assertIn("scope_violated", codes, "50 recent gate receipts must not push a model safety violation out of the 50-run window")
+        self.assertEqual(codes & {"gate_fail_rate", "gate_spawn_failed", "gate_mutated_tree", "recurring_gate_escape", "timeout_rate"}, set())
+        self.assertFalse(any("gate" in tip.lower() or ".cofleet.json" in tip for tip in report["recommendations"]))
+
+    def test_first_push_green_tip_fits_updates_without_failed_check_notes(self):
+        for pr in range(1, 6):
+            _shipped_and_outcome(self.store, sup.subject(pr), pr, merged=True, green=(pr <= 3), real_fail=0,
+                                 updates=(1 if pr > 3 else 0), created_ns=self.now - (6 - pr) * 1000, note=None)
+        report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=self.now)
+        self.assertIn("first_push_green_rate", {a["code"] for a in report["anomalies"]})
+        self.assertTrue(any("follow-up commits" in tip and "any failed checks" in tip for tip in report["recommendations"]), report["recommendations"])
+
+    def test_two_versions_are_compared_by_the_same_runs(self):
+        _review_pair(self.store, sup.subject(1), created_ns=self.now - 2000)
+        _gate_receipt(self.store, sup.subject(1), "timeout", created_ns=self.now - 1000)
+        options = retro.RetroOptions(compare_versions=("1.0.0", "1.1.0"))
+        old = retro.evaluate(self.repo, {"host_aliases": {}}, options, now_ns=self.now)["version_comparison"]["old"]
+        self.assertEqual((old["runs"], old["timeout_rate"]), (1, 0.0))
+
+    def test_no_tip_sends_anybody_to_a_gate(self):
+        codes = ("scope_violated", "isolation_violation", "cleanup_unconfirmed", "backend_failed", "invalid_run", "timeout_rate", "timeout_waste_pct",
+                 "first_push_green_rate", "churn_rounds", "unsynced_shipped_prs", "waiver_rate_coverage_gap", "corrupt_receipt", "escaped_defect")
+        for alert in [{"code": code} for code in codes] + [{"code": "timeout_rate", "by_kind": {kind: 1}} for kind in retro.STAGES]:
+            [tip] = retro._recommendations([alert])
+            self.assertNotRegex(tip, r"(?i)\bgates?\b|\.cofleet\.json", alert)
+        gone = ("gate_fail_rate", "gate_spawn_failed", "gate_mutated_tree", "recurring_gate_escape", "waiver_rate_gates_missing")
+        self.assertEqual(retro._recommendations([{"code": code} for code in gone]), [])
 
 
 if __name__ == "__main__":

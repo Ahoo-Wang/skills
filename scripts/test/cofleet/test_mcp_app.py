@@ -122,6 +122,7 @@ class Spoken(test_dashboard.Board):
         for tool in tools.values():
             self.assertNotIn("required", tool["inputSchema"], "the host opens the pane without any argument")
             self.assertEqual((tool["annotations"]["readOnlyHint"], tool["annotations"]["destructiveHint"]), (True, False))
+            self.assertNotRegex(tool["title"] + " " + tool["description"], r"(?i)\bgates?\b", "nothing of them is counted")
 
     def test_it_shows_what_the_command_shows(self):
         self.review(found=[sup.finding(file="src/app.py")])
@@ -201,16 +202,21 @@ class Inside(test_dashboard.Board):
         data = self.call("read_dashboard")["structuredContent"]
         self.assertEqual(data["evidence"]["newest_receipt_ns"], seen[-1], "so the page sees that it is up to date")
 
-    def test_how_the_gates_went(self):
-        self.assertEqual(mcp_app._evidence(self.store), {"gate_runs": 0, "gate_passed": 0, "gate_ms_p50": None, "gate_ms_p95": None, "waivers": 0})
+    def test_what_stands_beside_the_dashboard(self):
+        """How often the user has let something go, and when the last receipt came. That of a gate is news like any other, and counted nowhere."""
+        evidence = lambda: self.call("read_dashboard", force=True)["structuredContent"]["evidence"]
+        written_ns = lambda path: int(os.path.basename(path)[:20])
+        self.assertEqual(evidence(), {"waivers": 0, "newest_receipt_ns": None})
         subject = gitio.load_subject(gitio.open_repo(self.repo), None).data
-        for outcome, duration in (("passed", 1000), ("failed", 4000), ("passed", 3000), ("timeout", 60000), ("passed", 2000)):
-            self.store.append("gate", subject, {
+        for outcome in ("passed", "failed", "timeout"):
+            path = self.store.append("gate", subject, {
                 "gate_id": "unit", "scope": "head", "authority": "base_config", "config_oid": None, "argv": ["true"], "tested_tree": None,
-                "outcome": outcome, "child_exit": None, "timeout_sec": 60, "duration_ms": duration, "cleanup": "confirmed", "log_path": None, "log_sha256": None})
-        self.store.append("waiver", subject, {
-            "hold": "coverage_gap", "finding_uids": [], "gate_ids": [], "reason": sup.REASON, "confirmation": {"method": "tty", "at_ns": 1}})
-        self.assertEqual(mcp_app._evidence(self.store), {"gate_runs": 5, "gate_passed": 3, "gate_ms_p50": 2000, "gate_ms_p95": 4000, "waivers": 1})
+                "outcome": outcome, "child_exit": None, "timeout_sec": 60, "duration_ms": 1000, "cleanup": "confirmed", "log_path": None, "log_sha256": None})
+        self.assertEqual(evidence(), {"waivers": 0, "newest_receipt_ns": written_ns(path)})
+        for waivers in (1, 2):
+            path = self.store.append("waiver", subject, {
+                "hold": "coverage_gap", "finding_uids": [], "gate_ids": [], "reason": sup.REASON, "confirmation": {"method": "tty", "at_ns": 1}})
+            self.assertEqual(evidence(), {"waivers": waivers, "newest_receipt_ns": written_ns(path)})
 
     def test_what_the_page_reads_is_there(self):
         """The page is tried with data by hand, so this holds that the real one has the same names."""
@@ -222,7 +228,7 @@ class Inside(test_dashboard.Board):
         found = data["dashboard"]
         [lane], [run] = found["lanes"], found["live"]["runs"]
         for where, names in (
-            (data, "view cwd base dashboard evidence"), (data["evidence"], "gate_runs gate_passed gate_ms_p50 gate_ms_p95 waivers newest_receipt_ns"),
+            (data, "view cwd base dashboard evidence"), (data["evidence"], "waivers newest_receipt_ns"),
             (found, "decisions lanes live corrupt_receipts unscanned_branches target spend delivery health unmerged_shipped repo_id redacted generated_ns"),
             (found["target"], "ref tip"), (found["health"], "anomalies"), (found["decisions"][0], "kind lane_id text"),
             (found["spend"], "total_usd estimated_partial_usd uncosted_runs lost_runs is_lower_bound"),
@@ -378,6 +384,19 @@ class Once(unittest.TestCase):
         for thread in threads:
             thread.join(60)
         self.assertEqual((answers, len(self.calls)), ([1] * 8, 1))
+
+
+class EvidenceWithoutGatesTests(test_dashboard.Board):
+    def test_mcp_evidence_has_only_waivers_and_newest_receipt_ns(self):
+        subject = gitio.load_subject(gitio.open_repo(self.repo), None).data
+        self.store.append("gate", subject, {
+            "gate_id": "unit", "scope": "head", "authority": "base_config", "config_oid": None, "argv": ["true"], "tested_tree": None,
+            "outcome": "passed", "child_exit": 0, "timeout_sec": 60, "duration_ms": 1000, "cleanup": "confirmed", "log_path": None, "log_sha256": None})
+        self.store.append("waiver", subject, {
+            "hold": "coverage_gap", "finding_uids": [], "gate_ids": [], "reason": sup.REASON, "confirmation": {"method": "tty", "at_ns": 1}})
+        data = mcp_app.Server(io.BytesIO()).call({"name": "read_dashboard", "arguments": {"cwd": self.repo}})["structuredContent"]
+        self.assertEqual(set(data["evidence"]), {"waivers", "newest_receipt_ns"})
+        self.assertEqual(data["evidence"]["waivers"], 1)
 
 
 if __name__ == "__main__":

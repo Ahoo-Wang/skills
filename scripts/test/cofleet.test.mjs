@@ -24,10 +24,10 @@ const MODULES = {
   "view.py": [3, 530], "policy.py": [3, 1283], "repos.py": [3, 135], "backends/claude.py": [3, 436], "backends/codex_app_server.py": [3, 700],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 581], "runs.py": [3, 190],
   "align.py": [4, 257],"gate.py": [4, 395], "waive.py": [4, 222], "review.py": [4, 722], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 990],
-  "ship.py": [5, 570], "retro.py": [5, 809], "status.py": [5, 360],
-  "dashboard.py": [6, 430],
-  "ship_cli.py": [7, 200],
-  "cli.py": [8, 366], "mcp_app.py": [8, 385],
+  "ship.py": [5, 570], "retro.py": [5, 719], "status.py": [5, 360],
+  "dashboard.py": [6, 343],
+  "ship_cli.py": [7, 194],
+  "cli.py": [8, 366], "mcp_app.py": [8, 360],
 };
 const MAX_COMPLEXITY = 15;
 
@@ -413,7 +413,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
     delivery: { shipped_prs: 5, merged_prs: 4, first_push_green_rate: 0.29 }, health: { anomalies: [], corrupt_receipts: 0, is_lower_bound: false },
     spend: { total_usd: 4, estimated_partial_usd: 0.5, uncosted_runs: 1, lost_runs: 2, is_lower_bound: true }, decisions: [], ...more,
   });
-  const evidence = { gate_runs: 4, gate_passed: 3, gate_ms_p50: 1600, gate_ms_p95: 65000, waivers: 1, newest_receipt_ns: 7 };
+  const evidence = { waivers: 1, newest_receipt_ns: 7 };
   const answer = (more, facts, where = { view: "pane", cwd: "/w/a", base: null }) => ({
     content: [], structuredContent: { ...where, dashboard: board(more), evidence: { ...evidence, ...facts } },
   });
@@ -454,7 +454,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("the page is one file that loads nothing, and no text in it becomes markup", () => {
     const page = read("cli/ui/dashboard.html");
-    assert.ok(linesOf(page) <= 780, `${linesOf(page)} lines`);
+    assert.ok(linesOf(page) <= 745, `${linesOf(page)} lines`);
     for (const banned of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "http://", "https://"]) {
       assert.ok(!page.includes(banned), banned);
     }
@@ -492,7 +492,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
       /Decisions 1 Needs your decision feat\/a rework cap \/w\/a The limit is reached high It breaks src\/a\.py:3 raised by claude /,
       /Lanes 2 feat\/a PR #42 Pin rework routine risk uncommitted changes 1 ahead held by: open blocking 1 open blocker rework 1\/4 fix findings gate, unit running for 1m 5s silent 5s /,
       /feat\/b Pin review high risk 1 ahead no holds 0 open blockers rework 0\/4 run review \(codex, blind\) review, claude, blind STALLED\? for 20m 0s silent 16m 0s /,
-      /Gate pass rate 75% \(3 of 4 runs\) Gate duration, p50 and p95 2s, 1m 5s Waivers 1 Most blocking trees in a lane 1 /,
+      /Evidence and health Waivers 1 Most blocking trees in a lane 1 /,
       /Confirmed spend at least \$3\.50 Estimated spend \$0\.50 Unpriced runs 3 PRs shipped and merged 5, 4 First push green 29% /,
       /Open blocking findings \(1\) high It breaks src\/a\.py:3 feat\/a, raised by claude$/,
     ]) assert.match(text, part);
@@ -510,8 +510,8 @@ describe("cofleet: its dashboard in Antigravity", () => {
     const page = await openWith(answer({
       target: { ref: null, tip: "" }, lanes: [lane("a", { error: "internal", holds: null, risk: null, stage: "unknown" })], unscanned_branches: 3,
       corrupt_receipts: ["x.json: its digest does not fit"],
-    }, { gate_runs: 0, gate_passed: 0, gate_ms_p50: null, gate_ms_p95: null }));
-    for (const part of [/^CoFleet INCOMPLETE: 4 gaps /, /Nothing waits for you in what could be examined/, /holds unknown/, /risk unknown/, /Gate pass rate none Gate duration, p50 and p95 unknown/,
+    }, { waivers: undefined }));
+    for (const part of [/^CoFleet INCOMPLETE: 4 gaps /, /Nothing waits for you in what could be examined/, /holds unknown/, /risk unknown/, /Evidence and health Waivers unknown /,
       /Gaps \(4\) No target branch was found.* Unreadable receipt: x\.json.* feat\/a could not be examined \(internal\)\. 3 more branches without a worktree, not examined\.$/]) {
       assert.match(page.text(), part);
     }
@@ -520,7 +520,9 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("the card is small, says its size once, and does not go on asking", async () => {
     const page = await openWith(answer(busy, {}, { view: "card", cwd: "/w/a", base: null }));
-    assert.match(page.text(), /^CoFleet git\.example\.com\/team\/app, .* complete 1 decision 2 active runs 2 lanes 1 open blocker 75% gates passed$/);
+    assert.match(page.text(), /^CoFleet git\.example\.com\/team\/app, .* complete 1 decision 2 active runs 2 lanes 1 open blocker$/);
+    const [, columns] = read("cli/ui/dashboard.html").match(/\.stats \{[^}]*repeat\((\d+),/);
+    assert.equal(page.find("stats")[0].kids.length, Number(columns), "the tiles fill their row");
     await page.send({ method: "ui/notifications/host-context-changed", params: { theme: "dark" } });
     await page.pass(300_000);
     assert.deepEqual(page.take(), [], "one is there for every time that somebody asked");
@@ -531,6 +533,25 @@ describe("cofleet: its dashboard in Antigravity", () => {
     assert.deepEqual(sizes, [{ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { height: 97, width: 481 } }]);
     await fresh.send({ method: "ui/notifications/tool-result", params: failure });
     assert.match(fresh.text(), /^usage \/w\/a is in no worktree Retry$/);
+  });
+
+  test("a server from before an update gives no warnings, and the page says that they are missing", async () => {
+    const former = { gate_runs: 4, gate_passed: 3, gate_ms_p50: 1600, gate_ms_p95: 65000 };
+    const cleanup = { code: "cleanup_unconfirmed", severity: "critical", count: 1, message: "cleanup_unconfirmed=1 in safety window" };
+    const timeout = { code: "timeout_rate", severity: "warning", by_kind: { review: 1 }, message: "timeout_rate 10.0% exceeds 5% (1/10; review=1)" };
+    const unheardOf = { code: "some_other_code", severity: "critical" };
+    const seen = async (anomalies, facts, view) =>
+      (await openWith(answer({ ...busy, health: { anomalies } }, facts, { view, cwd: "/w/a", base: null }))).text();
+    for (const view of ["pane", "card"]) {
+      const silent = await seen([], former, view);
+      assert.match(silent, /INCOMPLETE: 1 gap /, view);
+      for (const one of [cleanup, timeout, unheardOf]) assert.equal(await seen([one], former, view), silent, `${view}: ${one.code}`);
+    }
+    const then = await seen([cleanup], former, "pane"), now = await seen([cleanup, timeout], {}, "pane");
+    assert.match(then, /gate, unit running for 1m 5s /);
+    assert.match(then, /Gaps \(1\) Warnings are not shown: .* Restart it/);
+    assert.match(now, /^CoFleet complete /);
+    assert.match(now, /Warnings critical cleanup_unconfirmed=1 in safety window warning timeout_rate 10\.0% exceeds 5% \(1\/10; review=1\)$/);
   });
 
   test("an error is told, and can be tried again", async () => {

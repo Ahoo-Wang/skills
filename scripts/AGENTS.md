@@ -217,9 +217,7 @@ deleted rule or the receipts proving what breaks without it.
    --strict` still exits 20 on `timeout_rate` and `timeout_waste_pct` alerts).
    What nobody knows is `null` and never a good rate: `first_push_green` is
    `true` only when a check passed, and `escaped_defect_rate` stands beside its
-   `defect_label_coverage`. When `>= 2` of the last 20 merged PRs failed in CI
-   after local gates had passed on their final commit, `recurring_gate_escape`
-   proposes a local gate (promoting it by itself is `target v2`).
+   `defect_label_coverage`.
    `retro --compare-versions OLD NEW` says `ROLLBACK_RECOMMENDED` on any escaped
    defect of the new version, `INSUFFICIENT_DATA` below 10 merged PRs or 5 of
    them with a known first-push result for each, and then goes by a drop of more

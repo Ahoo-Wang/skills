@@ -75,5 +75,12 @@
     "change": "owner",
     "why": "Document per-repo gate_fail_rate (> 30% for n >= 5) and gate_spawn_failed anomalies, stages.gate fail_rate and failed_duration_ms metrics, and --redact hashing of global gate_fail_rate repository names in ship-pr/SKILL.md. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/89"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "45634c0cb09f",
+    "change": "owner",
+    "why": "Remove gate telemetry from retro (PR 1 of 2 removing local shadow-CI gates, design a-033fc4440d1c219c): update ship-pr/SKILL.md to drop stages.gate, gate_fail_rate, gate_spawn_failed, gate_mutated_tree, recurring_gate_escape, and gates_missing waiver-rate alerts, and clarify that the 50-run safety window counts model runs while historical gate receipts still load without corruption. Rules removed on purpose: gate_fail_rate, gate_spawn_failed, gate_mutated_tree, recurring_gate_escape, and gates_missing waiver-rate retro alerts.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/102"
   }
 ]
