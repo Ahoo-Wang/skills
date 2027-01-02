@@ -690,17 +690,21 @@ function numbers() {
 }
 
 const RETIRED_ALERTS = new Set(["gate_fail_rate", "gate_spawn_failed", "gate_mutated_tree", "recurring_gate_escape", "waiver_rate_gates_missing"]);
-
+function warningOf(one) {
+  if (RETIRED_ALERTS.has(one.code)) return null;
+  if (one.code === "timeout_rate" && one.by_kind && one.by_kind.gate > 0) {
+    const kept = Object.entries(one.by_kind).filter(([kind, n]) => kind !== "gate" && n > 0).map(([kind, n]) => `${kind}=${n}`);
+    return kept.length ? { severity: one.severity, text: `timeout_rate (${kept.join(", ")})` } : null;
+  }
+  return { severity: one.severity, text: one.message || words(one.code) };
+}
 function health() {
   const { dash } = state, open = openFindings(dash), gaps = gapsOf(dash);
-  const warnings = dash.health.anomalies.filter((one) => !RETIRED_ALERTS.has(one.code));
+  const warnings = dash.health.anomalies.map(warningOf).filter(Boolean);
   const part = (title, items) => items.length > 0 && el("div", "part", [el("h3", "", title), list("lines", items)]);
   return section("Evidence and health", null, [
-    numbers(),
-    part(`Open blocking findings (${open.length})`, open.map(findingLine)),
-    part("Warnings", warnings.map((one) => el("li", "", [
-      badge(one.severity, one.severity === "critical" ? "danger" : "warning"), el("span", "", ` ${one.message || words(one.code)}`),
-    ]))),
+    numbers(), part(`Open blocking findings (${open.length})`, open.map(findingLine)),
+    part("Warnings", warnings.map((one) => el("li", "", [badge(one.severity, one.severity === "critical" ? "danger" : "warning"), el("span", "", ` ${one.text}`)]))),
     part(`Gaps (${gaps.length})`, gaps.map((text) => el("li", "", text))),
   ]);
 }

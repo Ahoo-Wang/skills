@@ -454,7 +454,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("the page is one file that loads nothing, and no text in it becomes markup", () => {
     const page = read("cli/ui/dashboard.html");
-    assert.ok(linesOf(page) <= 749, `${linesOf(page)} lines`);
+    assert.ok(linesOf(page) <= 753, `${linesOf(page)} lines`);
     for (const banned of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "http://", "https://"]) {
       assert.ok(!page.includes(banned), banned);
     }
@@ -537,13 +537,15 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("what a server from before an update counts of gates is shown nowhere", async () => {
     const former = { gate_runs: 4, gate_passed: 3, gate_ms_p50: 1600, gate_ms_p95: 65000 };
-    const kept = { code: "timeout_rate", severity: "warning", message: "timeout rate 10%" };
+    const kept = { code: "timeout_rate", severity: "warning", message: "timeout_rate 10.0% exceeds 5% (1/10; review=1)", by_kind: { review: 1 } };
+    const gateOnlyTimeout = { code: "timeout_rate", severity: "warning", message: "timeout_rate 10.0% exceeds 5% (1/10; gate=1)", by_kind: { gate: 1 } };
     const retired = [
       { code: "gate_fail_rate", severity: "warning", message: "gate_fail_rate 80% (4/5)" },
       { code: "gate_spawn_failed", severity: "warning" },
       { code: "gate_mutated_tree", severity: "critical", message: "gate_mutated_tree=1" },
       { code: "recurring_gate_escape", severity: "warning" },
       { code: "waiver_rate_gates_missing", severity: "warning" },
+      gateOnlyTimeout,
     ];
     const withKept = { ...busy, health: { anomalies: [kept] } };
     const withLegacy = { ...busy, health: { anomalies: [...retired, kept] } };
@@ -553,9 +555,13 @@ describe("cofleet: its dashboard in Antigravity", () => {
         openWith(answer(withLegacy, former, { view, cwd: "/w/a", base: null })),
       ]);
       assert.equal(then.text(), now.text(), view);
-      assert.doesNotMatch(then.text(), /gates? (?:pass|duration|run|fail|spawn|mutated|escape|missing)|75%|80%/i, view);
-      if (view === "pane") assert.match(then.text(), /timeout rate 10%/);
+      assert.doesNotMatch(then.text(), /gates? (?:pass|duration|run|fail|spawn|mutated|escape|missing)|gate=|75%|80%/i, view);
+      if (view === "pane") assert.match(then.text(), /timeout_rate 10\.0% exceeds 5% \(1\/10; review=1\)/);
     }
+    const mixed = { code: "timeout_rate", severity: "warning", message: "timeout_rate 30.0% exceeds 5% (3/10; gate=1, review=2)", by_kind: { gate: 1, review: 2 } };
+    const mixedPage = await openWith(answer({ ...busy, health: { anomalies: [mixed] } }, former, { view: "pane", cwd: "/w/a", base: null }));
+    assert.match(mixedPage.text(), /timeout_rate \(review=2\)/);
+    assert.doesNotMatch(mixedPage.text(), /gate=|30\.0%|3\/10/);
   });
 
   test("an error is told, and can be tried again", async () => {
