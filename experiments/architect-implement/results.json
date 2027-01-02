@@ -61,5 +61,12 @@
     "change": "owner",
     "why": "Require English output in architect-implement prompts/upfront.md and prompts/rework.md, add small single-topic PR and explicit Left-out scope trimming (not passed to blind reviewers, never excluding data loss, security, auth, isolation, secrets, concurrency, or attacker-triggerable inputs) to upfront.md, and align rework.md with full out_of_contract exemptions so designs and rework do not expand on unpromised multi-condition edge cases. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/84"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "fba0eb28aa1a",
+    "change": "owner",
+    "why": "Add concrete root-cause invariant, module-boundary confinement, and privacy-safe external GitHub open-source benchmarking rules across architect-implement (SKILL.md, prompts/align.md, prompts/upfront.md) and rules/delivery-principles.md: name the broken or new invariant and its owning module (forbidding symptom-only patches while permitting small local fixes where the invariant is owned), state which likely change each boundary confines to one module, have task.md name the invariant with red_test covering the class of input, and on choices with >= 2 viable approaches and meaningful trade-offs let the host search generic terms (no private names, domains, or code) and attach neutral commit-linked OSS benchmarks without blocking when unavailable. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/93"
   }
 ]

@@ -16,11 +16,15 @@ Answer in this order, citing exact repository paths and line numbers where possi
    authorization and isolation, compatibility, and operational limits. Separate requirements given by the task from
    invariants discovered in the code.
 2. **Module boundaries and contracts.** Name each affected module, its owned responsibilities, public interfaces or
-   schemas, error/failure modes, and callers or consumers that must stay aligned.
-3. **Alternatives (2–3 viable options).** Compare concrete options honestly: what changes, complexity, operational or
-   migration cost, and how each option can fail. Include a minimal or do-less option when reasonable.
+   schemas, error/failure modes, and callers or consumers that must stay aligned. Say which likely change each boundary
+   confines to one module.
+3. **Alternatives (2–3 viable options).** Name the broken or new invariant and the one module that owns it; an option
+   that handles only the reported case is not an option (generality stops at what the contract promises). Compare
+   concrete options honestly: what changes, complexity, operational or migration cost, and how each option can fail.
+   Include a minimal or do-less option when reasonable, and weigh any attached open-source benchmarks.
 4. **Recommendation and flip condition.** State your chosen option, why it best keeps the invariants, and the single
-   concrete observation or requirement change that would flip your recommendation to another option.
+   concrete observation or requirement change that would flip your recommendation to another option (when a choice with
+   meaningful trade-offs lacked an external benchmark, note what finding from one would flip it).
 5. **Testable implementation steps.** Break the work into small, ordered vertical slices that compile and verify
    incrementally, naming the files each step owns. Prefer small, single-topic PRs; keep optional hardening out of
    acceptance criteria and lane dependencies.
