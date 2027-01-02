@@ -312,6 +312,10 @@ def _admission(place: Place, body: dict):
         body["effective_risk"] = policy.prelaunch(place.learn(ledger), body["source"], backend=backend, mode=body["mode"], is_dispute=is_dispute)
         if is_dispute and policy.Lineage(place.situation).disputed(body["backend"]).intersection(body["prior_uids"]):
             raise SwarmError("nothing_to_recheck", "another run has asked this reviewer about these findings on this very tree meanwhile")
+        if body["mode"] == "delta" and not is_dispute:
+            fresh_uids = {item["uid"] for item in policy.to_recheck(place.situation, body["source"], backend=backend)}
+            if fresh_uids != set(body["prior_uids"]):
+                raise SwarmError("nothing_to_recheck", "what this delta run has to recheck changed while the snapshot was prepared")
         if "claude" in policy.Lineage(place.situation).authors - set(body["authors"]):
             body["authors"] = [*body["authors"], "claude"]
         if body["source"] == "cli":

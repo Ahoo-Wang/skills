@@ -365,16 +365,21 @@ class Lineage:
                       r["created_ns"] > self._started_ns(last) or r["subject"]["head_tree"] == last["subject"]["head_tree"]) for r in self.reviews)
         return None if is_void else last
 
+    def _full_deltas_here(self, family: str | None) -> list:
+        """The delta runs of a family that came to a verdict on all of this very tree. The first of them is its one try for a vote here."""
+        return [r for r in self.reviews if self.same_tree(r) and r["body"]["run_id"] in self.full_deltas and _has_read(r, "delta", family)]
+
     def _settles(self, review: dict, family: str) -> bool:
         """Whether a delta run of a family approves this very tree, and all of the change, without a gap. No waiver stands in for that, and
-        neither does a run that was only asked about the old findings. The blind review that it builds on had ended before it began: a later
-        one is not what this run had to go by. How much has changed since plays no part."""
+        neither does a run that was only asked about the old findings, or a second try. The blind review that it builds on had ended before it
+        began: a later one is not what this run had to go by. How much has changed since plays no part."""
         body, anchor = review["body"], self.blind_anchor(family)
+        is_first = not any((self._started_ns(r), r["id"]) < (self._started_ns(review), review["id"]) for r in self._full_deltas_here(family))
         is_clean = (_has_read(review, "delta", family) and body["outcome"] == "approved"
                     and body["observed_model"] is not None and not gaps_of(body) and not _said_gaps(body))
         is_full = body["run_id"] in self.full_deltas and self._is_whole(review) and self.same_tree(review)
         is_built = anchor is not None and self._started_ns(review) >= anchor["created_ns"]
-        return is_clean and is_full and is_built and self._started_ns(review) > self._rework_ns() and self._is_wanted(review)
+        return is_first and is_clean and is_full and is_built and self._started_ns(review) > self._rework_ns() and self._is_wanted(review)
 
     def settling_votes(self, family: str | None) -> list:
         """The delta runs of a family that can be a vote: on high risk each beside one of another family."""
@@ -385,13 +390,22 @@ class Lineage:
         Where a blind one of the whole change has the place already, votes() would not ask for it. A family is asked once on a tree: when its
         run was no vote, as with a gap, or it refused, a blind one is next."""
         risk, anchor = self.risk()[0], self.blind_anchor(family)
-        has_looked = any(self.same_tree(r) and r["body"]["run_id"] in self.full_deltas and _has_read(r, "delta", family) for r in self.reviews)
-        if not anchor or self.same_tree(anchor) or has_looked or self.is_refused(family):
+        if not anchor or self.same_tree(anchor) or self._full_deltas_here(family) or self.is_refused(family):
             return False
         if risk != "high":
             return family not in self.authors and not self.votes(risk)[0]
         has_blind = self._whole_first_votes() if family == "claude" else self._whole_second_votes("claude")
-        return not (has_blind or self.is_refused() or self.waived("second_family_missing") or self.is_settled(risk))
+        is_done = has_blind or self.is_refused() or self.waived("second_family_missing") or self.is_settled(risk)
+        return not is_done and self._can_pair_delta(family, risk)
+
+    def _can_pair_delta(self, family: str | None, risk: str) -> bool:
+        """Whether a delta run of a family could be one of two votes. One of Codex needs a vote of Claude Code on the whole change beside it, which
+        is there or still to come: none comes once the user let that go, or a part of it. An author gives none while another family can."""
+        if family == "claude":
+            return True
+        is_awaited = not self.waived("review_missing") and not self.first_votes(risk)
+        is_apart = family not in self.authors or not (self.reachable - self.authors - {"claude"})
+        return is_apart and (is_awaited or bool(self._whole_first_votes()))
 
     def _lone_delta(self) -> dict | None:
         """The delta run that approves a routine change alone. An author never does, also when nobody else can look: that takes two blind ones."""
@@ -1123,9 +1137,14 @@ class _Plan:
         """Whether a delta run of a reviewer would give the vote that is missing, which costs less than one more blind run."""
         return "delta" if reviewer != "host" and self.line.awaits_delta(self.reviewers[reviewer]) else "blind"
 
+    def _is_waiting(self, reviewer: str) -> bool:
+        """Whether the delta run of a reviewer is good already and only waits for the other one. When just the second vote is missing, none comes."""
+        votes = self.line.settling_votes(self.reviewers[reviewer])
+        votes = votes if reviewer == "claude" else self.line._apart(votes, "claude")
+        return bool(votes) and {"review_missing", "second_family_missing"} <= set(self.codes)
+
     def _for_high(self) -> list:
-        """Claude Code for the first vote, and for the second one a family that did not write the change, as long as there is such a one. Whose
-        delta run is good already only waits for the other one."""
+        """Claude Code for the first vote, and for the second one a family that did not write the change, as long as there is such a one."""
         others = [name for name, family in self.reviewers.items() if family != "claude"]
         if self.line.is_refused():
             voted = {vote["body"]["family"] for vote in self.line.approvals()}
@@ -1136,7 +1155,7 @@ class _Plan:
         apart = [name for name in others if self.reviewers[name] not in self.line.authors] or others
         first = ["claude"] if "review_missing" in self.codes and "claude" in self.reviewers else []
         names = first + (apart[:1] if is_open else [])
-        return [name for name in names if not (is_open and self.line.settling_votes(self.reviewers[name]))]
+        return [name for name in names if not self._is_waiting(name)]
 
     def _for_routine(self) -> list:
         """One that did not write the change, or two families when nobody else can look. First comes whoever can do it by a delta run, and of these

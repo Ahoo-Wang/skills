@@ -657,17 +657,18 @@ class Delta(unittest.TestCase):
         self.assertEqual(self.held(history), ["review_missing"], "a part of the change is not enough here, whatever was waived")
 
     def test_it_hides_no_gap_of_a_blind_approval(self):
-        history, _, run = self.reworked()
+        history, _, _ = self.reworked()
         blind = history.review(subject(2), not_checkable=("logo.png",))
         found = evaluate(situation(history, subject(2), **self.KNOWN))
         self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("coverage_gap", ("logo.png (binary)",))])
         self.assertFalse([note for note in found.notes if note.startswith("first_vote: ")])
         line = policy.Lineage(situation(history, subject(2), **self.KNOWN))
         self.assertEqual((line.first_votes("high"), line.votes("high")[0], line.settling_votes("claude")), ([blind], blind, []))
-        settled = dict.fromkeys((entry["uid"] for entry in run["body"]["report"]["prior_dispositions"]), "fixed")
-        again = history.review(subject(2), mode="delta", dispositions=settled)
+        history, first, _ = self.reworked(delta={"mode": "guided"})
+        blind = history.review(subject(2), not_checkable=("logo.png",))
+        after = history.review(subject(2), mode="delta", dispositions={first["body"]["finding_index"][0]["uid"]: "fixed"})
         line = policy.Lineage(situation(history, subject(2), **self.KNOWN))
-        self.assertEqual((line.votes("high")[0], line.settling_votes("claude")), (blind, [again]), "nor does one that builds on it")
+        self.assertEqual((line.votes("high")[0], line.settling_votes("claude")), (blind, [after]), "nor does one that builds on it")
         self.assertEqual(self.held(history), ["coverage_gap"])
 
     def test_a_blind_run_that_ended_after_it_began_is_none_to_build_on(self):
@@ -700,7 +701,9 @@ class Delta(unittest.TestCase):
         history.review(subject(2), source="host")
         self.assertEqual(self.held(history), ["open_blocking", "review_missing"])
         history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
-        self.assertEqual(self.held(history), [], "a second round takes nothing from it")
+        self.assertEqual(self.held(history), ["review_missing"], "it closes the finding, and the one try for a vote on tree 2 was before")
+        history.review(subject(2))
+        self.assertEqual(self.held(history), [])
 
     def test_a_routine_change_needs_nobody_beside_it(self):
         routine = {"floor": ("routine", [])}
@@ -907,6 +910,8 @@ class SecondDelta(unittest.TestCase):
         history.review(subject(2))
         self.assertEqual(self.held(history), ["second_family_missing"])
         self.codex(history, subject(2), mode="delta", dispositions=settled)
+        self.assertEqual(self.held(history), ["second_family_missing"], "Codex had its one try for a vote on tree 2 before")
+        self.codex(history, subject(2))
         self.assertEqual(self.held(history), [])
 
     def test_it_ends_the_hold_for_rework_too(self):
@@ -946,7 +951,9 @@ class SecondDelta(unittest.TestCase):
         self.assertIn("open_blocking", self.held(history), "the last word counts")
         self.assertEqual([self.asked(history, backend) for backend in ("claude", "codex")], [[uid], [uid]], "what is open may always be settled")
         self.codex(history, subject(2), mode="delta", dispositions={uid: "fixed"})
-        self.assertEqual((self.held(history), self.asked(history, "codex")), ([], None))
+        self.assertEqual((self.held(history), self.asked(history, "codex")), (self.BOTH, None), "the finding is closed, and the one try for a vote was the first")
+        self.codex(history, subject(2))
+        self.assertEqual(self.held(history), [], "the blind run is the vote")
 
     def test_no_run_is_paid_for_where_the_blind_review_may_not_be_built_on(self):
         """The user has taken Codex back since then."""
@@ -3534,6 +3541,63 @@ class BlindOnceVoteRule(unittest.TestCase):
         history.review(subject(2), mode="delta", dispositions={u1: "fixed", u2: "fixed"}, **SecondDelta.CODEX)
         history.gate(subject(2))
         self.assertEqual(holds(history, subject(2), floor=HIGH, gates={"unit": UNIT}), ["second_family_missing"])
+
+    def test_second_full_delta_after_open_or_gap_never_replaces_blind_vote(self):
+        # Routine: open first full delta consumes the single delta vote attempt on tree 2; second delta closes finding but needs blind vote.
+        h1 = History()
+        r1 = h1.review(subject(1), outcome="changes_requested", findings=[finding("F1")])
+        u1 = r1["body"]["finding_index"][0]["uid"]
+        h1.review(subject(2), mode="delta", outcome="changes_requested", dispositions={u1: "open"})
+        h1.review(subject(2), mode="delta", dispositions={u1: "fixed"})
+        h1.gate(subject(2))
+        self.assertEqual(holds(h1, subject(2), gates={"unit": UNIT}), ["review_missing"])
+        # Material gap on first full delta also consumes the vote attempt even if a later delta runs clean.
+        h2 = History()
+        r2 = h2.review(subject(1), outcome="changes_requested", findings=[finding("F1")])
+        u2 = r2["body"]["finding_index"][0]["uid"]
+        h2.review(subject(2), mode="delta", dispositions={u2: "fixed"}, not_checked=(gap("schema"),))
+        h2.review(subject(2), mode="delta", dispositions={u2: "fixed"})
+        h2.gate(subject(2))
+        self.assertEqual(holds(h2, subject(2), gates={"unit": UNIT}), ["review_missing"])
+        # Timed-out delta does NOT consume the vote attempt; retry settles cleanly.
+        h3 = History()
+        r3 = h3.review(subject(1), outcome="changes_requested", findings=[finding("F1")])
+        u3 = r3["body"]["finding_index"][0]["uid"]
+        h3.review(subject(2), mode="delta", outcome="timeout")
+        h3.review(subject(2), mode="delta", dispositions={u3: "fixed"})
+        h3.gate(subject(2))
+        self.assertEqual(holds(h3, subject(2), gates={"unit": UNIT}), [])
+
+    def test_high_risk_waived_first_or_partial_vote_asks_codex_blind_not_delta(self):
+        # Waived review_missing: Codex delta cannot form a pair, so plan asks codex blind (before and even if a Codex delta exists).
+        h1 = History()
+        h1.review(subject(1), risk="high", **SecondDelta.CODEX)
+        h1.waive(subject(2), "review_missing")
+        h1.gate(subject(2))
+        s1 = situation(h1, subject(2), floor=HIGH, gates={"unit": UNIT}, codex_enabled=True)
+        self.assertFalse(policy.Lineage(s1).awaits_delta("openai"))
+        p1 = policy.next_actions(s1)
+        self.assertEqual([(a["action"], a.get("reviewer"), a.get("mode")) for a in p1], [("run_review", "codex", "blind")])
+        h1.review(subject(2), mode="delta", **SecondDelta.CODEX)
+        p1_after = policy.next_actions(situation(h1, subject(2), floor=HIGH, gates={"unit": UNIT}, codex_enabled=True))
+        self.assertEqual([(a["action"], a.get("reviewer"), a.get("mode")) for a in p1_after], [("run_review", "codex", "blind")])
+        # Waived partial_review: Claude has only a partial vote, so Codex delta cannot pair either -> asks codex blind.
+        h2 = History()
+        h2.review(subject(1), risk="high", **SecondDelta.CODEX)
+        h2.review(subject(2), reviewed_from=oid(900), risk="high")
+        h2.waive(subject(2), "partial_review")
+        h2.gate(subject(2))
+        s2 = situation(h2, subject(2), floor=HIGH, gates={"unit": UNIT}, codex_enabled=True)
+        self.assertFalse(policy.Lineage(s2).awaits_delta("openai"))
+        p2 = policy.next_actions(s2)
+        self.assertEqual([(a["action"], a.get("reviewer"), a.get("mode")) for a in p2], [("run_review", "codex", "blind")])
+
+    def test_high_risk_delta_of_codex_as_an_author_only_where_no_other_family_can_look(self):
+        history = History()
+        history.review(subject(1), authors=("openai",), risk="high", **SecondDelta.CODEX)
+        for host, expected in (("gemini", False), (None, True)):
+            now = situation(history, subject(2), floor=HIGH, codex_enabled=True, host_family=host)
+            self.assertEqual(policy.Lineage(now).awaits_delta("openai"), expected, host)
 
 
 if __name__ == "__main__":
