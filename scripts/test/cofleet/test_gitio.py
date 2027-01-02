@@ -154,21 +154,16 @@ class Change(RepoCase):
                          GIT_CONFIG_KEY_0="diff.context", GIT_CONFIG_VALUE_0="1"):
             self.assertEqual(self.subject(), right)
 
-    def test_what_lies_between_two_states(self):
-        """The same as for the whole change, and also between trees: after an amend nothing else may be left of a state."""
+    def counted(self):
+        """The lines of each file that the change has, and whether it is binary."""
         repo = gitio.open_repo(self.repo)
-        found = gitio.load_subject(repo, None)
-        whole, tree = gitio.risk_changes(repo, found), found.data["head_tree"]
-        self.assertEqual([(c.path, c.status, c.added, c.deleted, c.binary) for c in whole], [
-            ("README.md", "D", 0, 1, False), ("new.txt", "A", 1, 0, False), ("src/app.py", "M", 1, 1, False)])
-        for head in (found.head, tree):
-            self.assertEqual(gitio.changes_between(self.repo, found.base, head), whole)
-        self.assertEqual(gitio.changes_between(self.repo, tree, tree), [])
-        later = self.commit("binary", {"a.bin": b"\0"})
-        self.assertEqual([(c.path, c.added, c.binary) for c in gitio.changes_between(self.repo, tree, later)], [("a.bin", 0, True)])
-        gone = "0" * 39 + "1"
-        for pair in ((gone, tree), (tree, gone)):
-            self.assertIsNone(gitio.changes_between(self.repo, *pair), "nobody can tell without the objects")
+        return {c.path: (c.status, c.added, c.deleted, c.binary) for c in gitio.risk_changes(repo, gitio.load_subject(repo, None))}
+
+    def test_how_much_of_it_there_is(self):
+        whole = {"README.md": ("D", 0, 1, False), "new.txt": ("A", 1, 0, False), "src/app.py": ("M", 1, 1, False)}
+        self.assertEqual(self.counted(), whole)
+        self.commit("binary", {"a.bin": b"\0"})
+        self.assertEqual(self.counted(), dict(whole, **{"a.bin": ("A", 0, 0, True)}))
 
     def test_what_a_branch_changed_while_it_went_on(self):
         start, own = self.git("rev-parse", "main"), self.git("rev-parse", "feat/x")
@@ -193,17 +188,18 @@ class Change(RepoCase):
 
     def test_an_attribute_does_not_make_a_text_of_what_is_binary(self):
         """Nor the other way round: what git itself takes for binary stays so, as it has no lines to count."""
-        base = self.git("rev-parse", "HEAD")
         files = {".gitattributes": "*.png diff\n*.py -diff\n", "a.png": b"a\0b\n", "b.png": b"a\n" * 4001 + b"\0", "src/c.py": "c = 1\n"}
-        found = gitio.changes_between(self.repo, base, self.commit("attributes", files))
-        self.assertEqual([(c.path, c.added, c.binary) for c in found], [
-            (".gitattributes", 2, False), ("a.png", 0, True), ("b.png", 4002, False), ("src/c.py", 0, True)], "only how it begins counts, as for git")
-        before, after = self.git("rev-parse", "HEAD"), self.commit("gone", {"a.png": None})
-        self.assertEqual([(c.path, c.deleted, c.binary) for c in gitio.changes_between(self.repo, before, after)], [("a.png", 0, True)])
+        self.commit("attributes", files)
         # A submodule is a commit of another repository, which nobody can read here.
         self.git("update-index", "--add", "--cacheinfo", "160000,%s,lib" % ("0" * 39 + "1"))
         self.git("commit", "-q", "-m", "module")
-        self.assertEqual([(c.path, c.added, c.binary) for c in gitio.changes_between(self.repo, after, "HEAD")], [("lib", 1, False)])
+        found = self.counted()
+        self.assertEqual({path: found[path] for path in (*files, "lib")}, {
+            ".gitattributes": ("A", 2, 0, False), "a.png": ("A", 0, 0, True), "b.png": ("A", 4002, 0, False), "src/c.py": ("A", 0, 0, True),
+            "lib": ("A", 1, 0, False)}, "only how it begins counts, as for git")
+        self.publish()
+        self.commit("gone", {"a.png": None})
+        self.assertEqual(self.counted()["a.png"], ("D", 0, 0, True))
 
     def test_what_a_merge_differs_in(self):
         repo, start, head = gitio.open_repo(self.repo), self.git("rev-parse", "main"), self.git("rev-parse", "HEAD")

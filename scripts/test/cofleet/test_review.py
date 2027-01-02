@@ -3,10 +3,11 @@ import sys; sys.dont_write_bytecode = True
 
 import json
 import os
+import types
 import unittest
 from unittest import mock
 
-from _support import REPO_ID, History, RepoCase, TempCase, finding, tree_hash
+from _support import REPO_ID, History, RepoCase, TempCase, finding, gap, subject, tree_hash
 
 from cofleet import config, gitio, policy, receipts, review, work_ops
 
@@ -237,6 +238,35 @@ class Lanes(RepoCase):
                 history.review(now, outcome="changes_requested", findings=[finding(file="src/app.py")])
         error = self.assertRaisesCode("run_cap", policy.prelaunch, about, "cli")
         self.assertIn("1 runs of the CLI", str(error))
+
+
+class DeltaAdmissionRace(RepoCase):
+    """F2: what an ordinary delta run has to recheck is asked once more under the admission lock."""
+
+    def admit(self, history, prior_uids=()):
+        """The check of a delta run on tree 2 that was prepared with these findings, by the receipts that are there now."""
+        ledger, place = types.SimpleNamespace(receipts=history.receipts, states=history.states, corrupt=[]), mock.Mock()
+        place.learn.side_effect = lambda l: setattr(place, "situation", policy.Situation(subject(2), l.receipts, l.states)) or place.situation
+        review._admission(place, {
+            "source": "cli", "mode": "delta", "backend": "claude", "authors": ["human"],
+            "input_sha256": {policy.DELTA_PROMPT: "0" * 64}, "prior_uids": list(prior_uids),
+        })(ledger)
+
+    def test_admission_rejects_stale_vote_delta_after_intervening_full_delta(self):
+        h = History()
+        h.review(subject(1))
+        self.admit(h)
+        # A prepared vote-only delta (prior_uids=[]) is admitted AFTER an intervening full delta finished with a material gap.
+        h.review(subject(2), mode="delta", not_checked=(gap("schema"),))
+        self.assertRaisesCode("nothing_to_recheck", self.admit, h)
+
+    def test_admission_rejects_a_delta_whose_findings_changed_meanwhile(self):
+        h = History()
+        h.review(subject(1))
+        uid = h.review(subject(1), source="host", outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        error = self.assertRaisesCode("nothing_to_recheck", self.admit, h)
+        self.assertIn("changed while the snapshot was prepared", str(error))
+        self.admit(h, [uid])
 
 
 if __name__ == "__main__":

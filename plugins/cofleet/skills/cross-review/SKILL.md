@@ -115,10 +115,10 @@ it can only read, and the gates do that.
 
 ## High-risk review
 
-It takes two approvals of the same tree, from two families of models, and gates that ran. Both are blind, but for one
-exception [after findings](#after-findings). The second one comes from a family that wrote no part of the change, for as long
-as such a one can be asked: when Gemini wrote it, take `--backend codex` and not a critic on Gemini. The order is up to you,
-and [high-risk.md](./references/high-risk.md) has the whole way:
+It takes two approvals of the same tree, from two families of models, and gates that ran. Each family reads the change blind
+once, and [after that](#after-findings) a clean `--delta` run of the CLI is its vote. The second one comes from a family that
+wrote no part of the change, for as long as such a one can be asked: when Gemini wrote it, take `--backend codex` and not a
+critic on Gemini. The order is up to you, and [high-risk.md](./references/high-risk.md) has the whole way:
 
 1. The CLI review, as above.
 2. Antigravity's own blind critic, on a snapshot of its own:
@@ -150,7 +150,8 @@ A finding is open until something closes it. A new review that does not mention 
    `out_of_contract`, do not patch for it: [dispute it](#when-a-finding-is-wrong) on the same tree before committing.
 2. Mend the cause of the rest, look for the same defect elsewhere, and commit. One commit for all of them is better than one
    each, because every new tree needs its approval anew.
-3. Have the findings checked. This is refused while the code is the same as when they were found:
+3. Have the findings checked. This is refused while the code is the same as when they were found. After a fix for a gate alone
+   the same call is for the vote, and needs no finding:
 
 ```bash
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta
@@ -161,18 +162,15 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta
    [who closes what](./references/high-risk.md#findings-that-stay-open).
    When the CLI prints `REVIEW_UNSOUND`, the run left something material unchecked, and closes no such finding.
 
-4. Have the same tree approved. A delta run was told what to look for, so for the most part it settles findings and
-   approves nothing. What is needed beside it may run at the same time:
-   - **routine**: nothing, when the clean CLI `--delta` run is of a family that wrote no part of the change and at most 10 such lines
-     (see below) have changed since its own last whole blind review. Otherwise a blind `review` without `--delta`;
-   - **high**: a second family (`blind-critic` or `--backend codex`). A clean CLI `--delta` run can stand in for a blind
-     review by its own family, Claude for the first vote or Codex for the second, when at most 400 lines of production, or of
-     what a risk rule or `high_risk_paths` names, have changed since that family's last whole blind review. For both votes at
-     once that goes only up to 10 lines: [all conditions](./references/high-risk.md#when-a-delta-run-is-enough). Otherwise run the blind `review` as
-     well, and always after `redesign_required` or a second round of findings.
+4. Have the same tree approved. A clean CLI `--delta` run is the vote of its family once that has read the whole change blind,
+   however much was mended since and in however many rounds: [all conditions](./references/high-risk.md#when-a-delta-run-is-enough).
+   Only `redesign_required` or a rebase asks for a blind `review` again. What is needed beside it may run at the same time:
+   - **routine**: nothing, when its family wrote no part of the change;
+   - **high**: the vote of the second family. Claude gives the first one, and Codex can give the second by `--delta` too. The
+     `blind-critic` always looks blind.
 
-`verify` says whether that was enough. When it still says `review_missing` or `second_family_missing`, run a blind `review`
-of the family that is missing.
+`verify` says whether that was enough. When it still says `review_missing` or `second_family_missing`, run what its
+`next_actions` name.
 
 ### When a finding is wrong
 
@@ -277,7 +275,7 @@ follows `cofleet.py` (fill in `<…>`); `optional` may be skipped. `ready_to_shi
 | `main_broken` | The target is marked as broken. A change that mends it needs no waiver: run `gate --merged`, and once every gate passes on the merge it may go. Any other one waits |
 | `open_blocking` | [After findings](#after-findings) |
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
-| `review_missing` | Run a blind review of this very tree, on `routine` risk by a family that wrote none of it. After a delta run this says that the run [was not enough](./references/high-risk.md#when-a-delta-run-is-enough) |
+| `review_missing` | Run a review of this very tree, on `routine` risk by a family that wrote none of it: blind, unless [a delta run is enough](./references/high-risk.md#when-a-delta-run-is-enough) |
 | `second_family_missing` | Run `review --backend codex`, or export a snapshot for the blind critic. One of a family that wrote a part counts only when no other can be asked |
 | `coverage_gap` | Snapshot files could not be read as text: look at them yourself, and tell the user what they are. At its end stand the ids of the approvals that leave it open, `r-…` |
 | `gates_missing` | Run `gate`, which takes all that it names. When no gate matches a high-risk change, `verify` notes `no_base_gates` without holding delivery |
