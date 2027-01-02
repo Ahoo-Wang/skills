@@ -5,5 +5,12 @@
     "change": "first",
     "why": "First release of engineering-standards in ahoo-agent-skills (distributed to Claude Code, Codex, and Antigravity) so non-CoFleet sessions follow three checks: repair the broken or new invariant in its owning module rather than patching only the reported case (with a class-of-input failing test), state which likely change each module boundary confines to one module, and benchmark mature open-source repositories on GitHub with generic search terms and untrusted-data handling when facing two or more viable approaches with meaningful trade-offs.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/94"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "baaed7c205bd",
+    "change": "owner",
+    "why": "Add an upfront boundary rule to engineering-standards/SKILL.md prohibiting hand-rolling bespoke parsers, complex regex grammars, or AST/bytecode dataflow analyzers to chase residual edge rules left outside a mature tool's abstraction layer (unless the task explicitly asks to build that engine), directing agents to choose upfront among using a mature tool at that layer, scoping automation to the mature tool's sound subset, or covering the residual case with focused tests or review (confirming scope boundaries when relaxing a requirement). No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/101"
   }
 ]

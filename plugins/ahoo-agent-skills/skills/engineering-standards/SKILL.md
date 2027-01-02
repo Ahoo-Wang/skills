@@ -27,6 +27,13 @@ current work, follow `architect-implement` instead. Never write these rules into
 - When introducing, splitting, or reshaping modules, name each module's owned responsibility and state explicitly which
   likely future change each boundary confines to a single module.
 - Prefer deleting or replacing a failing mechanism over layering another special-case guard on top of it.
+- **Do not hand-roll an analyzer, parser, or engine for residual edge rules.** When a mature tool covers the main
+  requirement and leaves a residual rule outside its abstraction layer, do not build a bespoke parser, complex regex
+  grammar, or AST/bytecode dataflow tracker to chase the last 5% (unless the task explicitly asks to build that engine).
+  Choose upfront among three options and state the trade-off before writing code:
+  1. use a mature tool that natively operates at that abstraction layer;
+  2. scope automated enforcement to the subset the mature tool enforces soundly; or
+  3. leave the residual case to focused tests or review, and confirm the scope boundary if it relaxes a requirement.
 
 ## 3. Benchmark mature open-source designs on real trade-offs
 
