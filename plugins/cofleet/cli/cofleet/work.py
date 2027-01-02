@@ -591,7 +591,7 @@ def _apply_requested_ops(contract: work_ops.Contract, model_text: str, repo_root
     """Validate and (when run succeeded cleanly within scope) apply data-only requested_operations atomically, each of the contract's only once."""
     try:
         model_ops = work_ops.extract_model_operations(model_text) if can_apply else []
-        all_ops = [*contract.requested_operations, *(op for op in model_ops if op not in contract.requested_operations)]
+        all_ops = list(contract.requested_operations) + [op for i, op in enumerate(model_ops) if op not in contract.requested_operations and op not in model_ops[:i]]
         if not all_ops:
             return [], [], []
         validated, op_violations = work_ops.validate_operations(all_ops, contract, repo_root)

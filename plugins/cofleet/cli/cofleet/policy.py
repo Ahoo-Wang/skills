@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from cofleet import risk as risk_mod
 from cofleet.base import SwarmError
 from cofleet.receipts import (
-    DISPUTE_PROMPT, FAILED, FINAL_RULES, SERIOUS, blocking, changed, is_closed, is_legacy_medium_only, is_same_spot, is_taken_back, last_word, relates, said_here,
+    DISPUTE_PROMPT, FAILED, FINAL_RULES, SERIOUS, _word_on, blocking, changed, is_closed, is_legacy_medium_only, is_same_spot, is_taken_back, last_word, relates, said_here,
 )
 from cofleet.risk import highest
 
@@ -349,7 +349,7 @@ class Lineage:
         has to be among those that it read, and who asked for changes without naming any has approved nothing. What it found holds by itself."""
         risky = {reason.partition(": ")[2] for reason in self.situation.floor[1]}.intersection(change["path"] for change in self.now["changed"])
         found = [look for look in map(self.blind_anchor, sorted(NAMED - {"claude"})) if look and not self.same_tree(look)
-                 and risky <= {change["path"] for change in look["subject"]["changed"]}
+                 and risky <= {change["path"] for change in look["subject"]["changed"]} - {gap["path"] for gap in look["body"]["coverage"]["not_checkable"]}
                  and (look["body"]["outcome"] == "approved" or any(entry["blocking"] for entry in look["body"]["finding_index"]))]
         return self._apart(found, "claude")
 
@@ -543,12 +543,12 @@ def _notes_on_votes(line: Lineage, risk: str):
 def _arbitrated_notes(line: Lineage) -> list:
     """What Claude has taken back by its final word alone: the family that raised it has not, so the user may want to look at that."""
     now, found = line.situation, []
-    agreed = {(r["body"]["family"], entry["uid"]) for r in line.reviews if r["body"]["outcome"] not in FAILED
-              for entry in (r["body"]["report"] or {}).get("prior_dispositions", ()) if entry["status"] == "withdrawn"}
     for uid, finding, raised in line.closed_findings():
         own, (said, by) = raised["body"]["family"], last_word(uid, raised, now.receipts, line.authors, line.now, line.reachable, now.file_blobs)
         is_final = said == "withdrawn" and FINAL_RULES in line.started_by_id.get(by["body"]["run_id"], by)["body"].get("input_sha256", ())
-        if is_final and finding["severity"] == "high" and own != "claude" and (own, uid) not in agreed:
+        agreed = any(r["body"]["family"] == own and is_same_spot(finding["file"], r["subject"], by["subject"], now.file_blobs)
+                     and _word_on(uid, finding, raised, r, True, True) == "withdrawn" for r in line.reviews)
+        if is_final and finding["severity"] == "high" and own != "claude" and not agreed:
             found.append("arbitrated: %s (high, raised by %s) withdrawn by claude in %s" % (uid, own, by["id"]))
     return found
 

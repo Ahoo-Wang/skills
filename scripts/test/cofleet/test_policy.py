@@ -2983,6 +2983,27 @@ class OneLook(unittest.TestCase):
             self.assertEqual([note for note in found.notes if note.startswith("arbitrated: ")],
                              ["arbitrated: %s (high, raised by openai) withdrawn by claude in %s" % (uid, ruling["id"])] if is_noted else [], (severity, family, by_raiser))
 
+    def test_unreadable_high_risk_file_does_not_count_as_read_by_look(self):
+        history = History(is_final=True)
+        about1 = subject(1, files=("db/schema.sql",))
+        about2 = subject(2, files=("db/schema.sql",))
+        history.review(about1, risk="high")
+        history.review(about1, risk="high", not_checkable=("db/schema.sql",), **SecondDelta.CODEX)
+        history.review(about2, mode="delta", risk="high")
+        now = situation(history, about2, floor=("high", ["surface: db/schema.sql"]), codex_enabled=True)
+        self.assertIn("second_family_missing", [h.code for h in evaluate(now).holds])
+        self.assertIn(("run_review", "codex", "blind"), [(a["action"], a.get("reviewer"), a.get("mode")) for a in policy.next_actions(now)])
+
+    def test_unsound_raiser_withdrawal_does_not_suppress_arbitrated_note(self):
+        history = History(is_final=True)
+        uid = history.review(subject(1), outcome="changes_requested", findings=[finding()], **SecondDelta.CODEX)["body"]["finding_index"][0]["uid"]
+        history.dispute(subject(1), [uid], "openai", "withdrawn", model="gpt-6.3-astra", read_evidence="shell_heuristic", not_checked=(gap("schema"),))
+        ruling = history.dispute(subject(1), [uid], "claude")
+        found = evaluate(situation(history, subject(1), codex_enabled=True))
+        self.assertNotIn("open_blocking", [h.code for h in found.holds])
+        self.assertEqual([n for n in found.notes if n.startswith("arbitrated: ")],
+                         ["arbitrated: %s (high, raised by openai) withdrawn by claude in %s" % (uid, ruling["id"])])
+
 
 if __name__ == "__main__":
     unittest.main()

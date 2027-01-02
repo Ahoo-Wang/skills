@@ -1118,6 +1118,14 @@ class Final(unittest.TestCase):
         self.assertFalse(self.is_over(later), "who sees it in a later state is heard")
         self.assertTrue(self.dispute("claude", about=later).is_over(later), "until Claude has looked at that one too")
 
+    def test_reopening_invalidates_earlier_final_credit_for_later_prefinal_fixed(self):
+        self.found().say("claude", "fixed")
+        self.history.is_final = False
+        self.say("claude", "open").say("claude", "fixed")
+        self.assertFalse(self.is_over(), "pre-final fixed cannot inherit superseded final credit after an intervening open")
+        self.history.is_final = True
+        self.assertTrue(self.say("claude", "fixed").is_over(), "a fresh final fixed closes it")
+
 
 class Landed(unittest.TestCase):
     """What stays behind with work that the target has by now."""

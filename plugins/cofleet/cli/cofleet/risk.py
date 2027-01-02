@@ -63,7 +63,7 @@ MEDIA = frozenset(
     "png jpg jpeg gif svg webp ico bmp tiff avif heic woff woff2 ttf otf eot mp3 mp4 m4a webm wav ogg flac mov avi".split()
 )
 # What an agent does as it is told there, although it is Markdown. Of these a reader has to see each line whole.
-INSTRUCTIONS = _any(r"(?:\A|/)(?:agents|claude|gemini|skill)\.md\Z", r"(?:\A|/)(?:rules|agents|prompts)/(?:.+/)?[^/]+\.md\Z")
+INSTRUCTIONS = _any(r"(?:\A|/)(?:agents|claude|gemini|skill)\.md\Z", r"(?:\A|/)(?:rules|agents)/(?:.+/)?[^/]+\.md\Z", r"(?:\A|/)prompts/.+")
 # How a file of a kind that nobody has to read begins, by its extension. An SVG is code.
 MAGIC = {
     "png": re.compile(rb"\x89PNG\r\n\x1a\n"), "jpg": re.compile(rb"\xff\xd8\xff"), "jpeg": re.compile(rb"\xff\xd8\xff"),

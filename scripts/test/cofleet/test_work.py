@@ -2682,6 +2682,24 @@ class NativeConfinementTests(sup.RepoCase):
         self.assertNotEqual(own["body"]["contract_sha256"], plain, "an older CLI goes on with none of ours")
         self.ok(*implement, "--continue-run", own["id"])
 
+    def test_duplicate_model_only_operations_are_deduplicated(self):
+        from cofleet import work, work_ops
+        self.put(os.path.join(self.repo, "src/old.py"), "x = 1\n")
+        self.put(os.path.join(self.repo, "src/a.py"), "a = 1\n")
+        cpath = self.put("c-dup.json", json.dumps({"allowed_paths": ["src/"]}))
+        contract, _ = work_ops.load_contract(cpath)
+        dup_delete = {"op": "delete", "path": "src/old.py"}
+        dup_rename = {"op": "rename", "src": "src/a.py", "dst": "src/b.py"}
+        model_text = (
+            "```cofleet-ops\n" + json.dumps([dup_delete, dup_delete, dup_rename]) + "\n```\n"
+            "```cofleet-ops\n" + json.dumps([dup_delete, dup_rename]) + "\n```\n"
+        )
+        applied, violations, errors = work._apply_requested_ops(contract, model_text, self.repo, True)
+        self.assertEqual((violations, errors), ([], []))
+        self.assertEqual(len(applied), 2)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "src/old.py")))
+        self.assertTrue(os.path.exists(os.path.join(self.repo, "src/b.py")))
+
 
 if __name__ == "__main__":
     unittest.main()

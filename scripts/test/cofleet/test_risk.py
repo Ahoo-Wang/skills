@@ -232,6 +232,11 @@ class InARepository(RepoCase):
         self.commit("change", {"docs/a.md": "b\n", ".cofleet.json": '{"schema_version":1}'})
         self.assertIn("repo_rule: docs/a.md", self.swarm("verify", "--json").result()["reasons"])
 
+    def test_non_markdown_prompt_file_is_not_prose(self):
+        from cofleet.risk import is_prose
+        self.assertFalse(is_prose("skills/a/prompts/system.txt"))
+        self.assertEqual(diff_risk_floor([change("skills/a/prompts/system.txt")])[0], "routine")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,10 +210,10 @@ def _may_close(finding: dict, raised: dict, words: list, now: dict) -> bool:
         if word.said == "open" and word.subject["head_tree"] != words[0].subject["head_tree"]:
             break
         is_reopened |= word.said == "open"
-        is_named = not word.is_final and (word.is_strict or is_reopened)
+        is_named = is_reopened or (word.is_strict and not word.is_final)
         family = word.receipt["body"]["family"] if is_named else own
         is_nobody = word.is_dispute or (is_named and family == "other")
-        if not is_nobody and closes(word.said, finding["file"], raised["subject"], word.subject, now, word.is_own):
+        if not is_nobody and closes(word.said, finding["file"], raised["subject"], word.subject, now, word.is_own and not is_reopened):
             closers.setdefault(family, word.said)
     return own in closers or list(closers.values()).count("fixed") > 1
 
