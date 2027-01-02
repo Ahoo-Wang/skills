@@ -1,4 +1,5 @@
 import sys; sys.dont_write_bytecode = True
+import hashlib
 import json
 import os
 import shutil
@@ -112,6 +113,8 @@ class CodexEndToEnd(CodexCase):
         turn_start = next(m for m in recvs if m.get("method") == "turn/start")["params"]
         self.assertNotIn("$schema", turn_start["outputSchema"])
         self.assertEqual(turn_start["outputSchema"]["title"], "CoFleetReport")
+        self.assertNotIn("view_token", turn_start["outputSchema"]["properties"])
+        self.assertEqual(sorted(turn_start["outputSchema"]["required"]), sorted(turn_start["outputSchema"]["properties"]))
 
         replies = {c["method"]: c["reply"] for c in calls if c["event"] == "server_request_reply"}
         self.assertEqual(replies["item/commandExecution/requestApproval"]["result"], {"decision": "decline"})
@@ -171,14 +174,16 @@ class CodexEndToEnd(CodexCase):
     def test_output_secret_scan_discards_report_before_receipt(self):
         secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         # Include newline immediately before token so JSON-escaped \nghp_... tests decoded-field scanning too!
-        self.fake_codex(summary="leaked token\n" + secret)
-        ran = self.ok(*CODEX_REVIEW, code=70)
-        self.assertEqual(ran.error, "isolation_violation")
-        self.assertNotIn(secret, ran.out + ran.err)
-        receipt = self.receipts().of("review")[-1]["body"]
-        self.assertIsNone(receipt["report"])
-        with open(receipt["log_path"], encoding="utf-8") as handle:
-            self.assertNotIn(secret, handle.read())
+        # Also in view_token, which the CLI overwrites: the scan has to come before that, or the secret would stay in the log.
+        for leaked in ({"summary": "leaked token\n" + secret}, {"token": "\n" + secret}):
+            self.fake_codex(**leaked)
+            ran = self.ok(*CODEX_REVIEW, code=70)
+            self.assertEqual(ran.error, "isolation_violation", list(leaked))
+            self.assertNotIn(secret, ran.out + ran.err)
+            receipt = self.receipts().of("review")[-1]["body"]
+            self.assertIsNone(receipt["report"])
+            with open(receipt["log_path"], encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "[redacted: codex output contained a secret]\n")
         # Failed turn error message carrying a secret must also be redacted from stderr
         self.fake_codex(turn_error={"message": "failed with " + secret, "codexErrorInfo": "other"})
         ran2 = self.ok(*CODEX_REVIEW, code=69)
@@ -248,6 +253,18 @@ class CodexEndToEnd(CodexCase):
         ran = self.ok(*CODEX_REVIEW, code=10)
         self.assertEqual(ran.done["outcome"], "changes_requested")
         self.assertEqual(len(self.receipts().of("review")[-1]["body"]["finding_index"]), 1)
+
+    def test_the_stamped_token_is_that_of_its_snapshot(self):
+        for tok in (None, "1" * 32, "not-a-hex-token"):
+            scen = {"verdict": "changes_requested", "findings": [finding(file="src/app.py")]}
+            if tok is not None:
+                scen["token"] = tok
+            self.fake_codex(**scen)
+            ran = self.ok(*CODEX_REVIEW, code=10)
+            rec = self.receipts().of("review")[-1]["body"]
+            self.assertEqual((ran.done["outcome"], len(rec["finding_index"])), ("changes_requested", 1), tok)
+            started = self.receipts().of("started")[-1]["body"]
+            self.assertEqual(hashlib.sha256(rec["report"]["view_token"].encode("ascii")).hexdigest(), started["view_token_sha256"], tok)
 
     def test_a_provider_of_the_users_own(self):
         """Over which one Codex goes is set in Codex. What counts here is which model has answered."""

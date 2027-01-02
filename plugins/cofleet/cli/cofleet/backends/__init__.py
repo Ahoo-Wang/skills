@@ -114,6 +114,11 @@ def child_env(prefixes: tuple, own: dict | None = None) -> dict:
     return {key: value for key, value in proc.scrub({**env, **(own or {})}).items() if not key.startswith(FORGES)}
 
 
+def report_form(full: dict) -> dict:  # a copy: the loaded schema is shared, and judges the report once the CLI has put the token in
+    own = {"properties": {k: v for k, v in full["properties"].items() if k != "view_token"}, "required": [k for k in full["required"] if k != "view_token"]}
+    return {key: own.get(key, value) for key, value in full.items() if key != "$schema"}
+
+
 def is_readable(change: ViewChange) -> bool:
     """Whether the snapshot shows a change. One with long lines that hold nobody up still has its patch, and has to be read."""
     return change.reason is None or (not change.material and change.patch is not None)

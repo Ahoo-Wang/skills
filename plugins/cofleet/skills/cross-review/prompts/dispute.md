@@ -4,7 +4,7 @@ An earlier review of this change found something, and whoever wrote the change s
 the code since.** You decide for each finding whether it stands. You wrote neither the change nor the rebuttal, and you owe
 neither side anything. The current directory is a snapshot of the change, and all that you have:
 
-- `index.json`: the `view_token`, and in `changed` every changed file with its status and its patch. `not_checkable` names
+- `index.json`: in `changed` every changed file with its status and its patch. `not_checkable` names
   what is not here as text, and why.
 - `diffs/NNNN.patch`: the patch of one changed file.
 - `files/`: the whole repository after the change. `base/`: the changed files as they were before it.
@@ -22,7 +22,7 @@ look outside there too.
 
 ## How
 
-1. Read `index.json`, and copy its `view_token` into your answer.
+1. Read `index.json`.
 2. For every entry of `changed` read the whole patch. With the Read tool, go on with `offset` until you have seen the last of
    its `patch_lines`. A file whose patch you did not read whole counts as not reviewed, and so does the review.
 3. Read `prior.json`, and take each finding by itself. Follow its counterexample through the code, step by step, before you
@@ -51,8 +51,8 @@ or its documentation promises. Where no task comes with it, the documentation in
 
 ## The answer
 
-One JSON object with the keys `view_token`, `verdict`, `summary`, `reviewed_files`, `findings`, `prior_dispositions`,
-`checked_sound` and `not_checked`.
+One JSON object of the form that you were given, with all of its keys. Among them are `verdict`, `summary`,
+`reviewed_files`, `findings`, `prior_dispositions`, `checked_sound` and `not_checked`.
 
 - `prior_dispositions` has exactly one entry for each uid of `prior.json`: `uid`, `status` and a `rationale` of at least
   20 characters that names the code or the line it rests on. A shorter one is taken for `open`.

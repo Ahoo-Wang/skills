@@ -33,7 +33,7 @@ def build_report():
             prior = [{"uid": one["uid"], "status": SAID.get("settled", "fixed"), "rationale": "The fix resolves this cleanly in line 1."} for one in json.load(handle)]
     unread = set(SAID.get("unread", []))
     return {
-        "view_token": SAID.get("token", index["view_token"]),
+        **({"view_token": SAID["token"]} if "token" in SAID else {}),
         "verdict": SAID.get("verdict", "approved"),
         "summary": SAID.get("summary", "codex reviewed all changes"),
         "reviewed_files": [c["path"] for c in index["changed"] if c["path"] not in unread],

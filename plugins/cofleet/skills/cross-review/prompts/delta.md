@@ -5,7 +5,7 @@ gate. You say for each finding whether it is settled, and whether the change as 
 for all of it, and not only for the rework. You wrote neither the change nor the findings. The current directory is a snapshot
 of the change as it is now, and all that you have:
 
-- `index.json`: the `view_token`, and in `changed` every changed file with its status and its patch. `not_checkable` names
+- `index.json`: in `changed` every changed file with its status and its patch. `not_checkable` names
   what is not here as text, and why.
 - `diffs/NNNN.patch`: the patch of one changed file, of the whole change and not only of the rework.
 - `files/`: the whole repository after the change. `base/`: the changed files as they were before it.
@@ -23,8 +23,7 @@ look outside there too.
 
 ## How
 
-1. Read `index.json`, and copy its `view_token` into your answer. Read `inputs/` when it is there, so that you know what the
-   change should do.
+1. Read `index.json`. Read `inputs/` when it is there, so that you know what the change should do.
 2. For every entry of `changed` read the whole patch, before you open `prior.json`: who knows the findings looks only where
    they were. With the Read tool, go on with `offset` until you have seen the last of its `patch_lines`. A file whose patch
    you did not read whole counts as not reviewed, and so does the review.
@@ -67,8 +66,8 @@ look outside there too.
 
 ## The answer
 
-One JSON object with the keys `view_token`, `verdict`, `summary`, `reviewed_files`, `findings`, `prior_dispositions`,
-`checked_sound` and `not_checked`.
+One JSON object with the keys `verdict`, `summary`, `reviewed_files`, `findings`, `prior_dispositions`, `checked_sound` and
+`not_checked`.
 
 - `prior_dispositions` has exactly one entry for each uid of `prior.json`: `uid`, `status` and a `rationale` of at least
   20 characters that names the code.

@@ -201,5 +201,12 @@
     "change": "owner",
     "why": "Allow Grep (without an escaping glob) alongside Read on the active Claude session's own spilled tool-results/toolu_* file in cross-review prompts (review.md, delta.md, dispute.md) and references/backends.md, matching the unified _own_place isolation invariant while keeping Glob, directory searches, escaping globs, and cross-session/cross-project paths blocked. Rule replaced on purpose: forbidding Grep on a session's own spilled tool-results file.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/96"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "1e2f9bf99546",
+    "change": "owner",
+    "why": "Stop asking CLI-spawned review models (Claude and Codex) to transcribe view_token from index.json in prompts/review.md, prompts/delta.md, and prompts/dispute.md (design a-efad0f5644e83c25), and document in references/backends.md and references/high-risk.md that the CLI stamps view_token directly on spawned runs while external --import-host-report imports keep view_token binding and token_mismatch checks unchanged. Rule removed on purpose: asking CLI-spawned review models to copy view_token out of index.json.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/98"
   }
 ]

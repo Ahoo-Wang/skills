@@ -21,7 +21,7 @@ const MODULES = {
   "base.py": [0, 172], "risk.py": [0, 217],
   "schema.py": [1, 150], "proc.py": [1, 310],
   "gitio.py": [2, 477], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 599], "backends/__init__.py": [2, 135],
-  "view.py": [3, 530], "policy.py": [3, 1283], "repos.py": [3, 135], "backends/claude.py": [3, 579], "backends/codex_app_server.py": [3, 700],
+  "view.py": [3, 530], "policy.py": [3, 1283], "repos.py": [3, 135], "backends/claude.py": [3, 578], "backends/codex_app_server.py": [3, 700],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 581], "runs.py": [3, 190],
   "align.py": [4, 270], "gate.py": [4, 395], "waive.py": [4, 222], "review.py": [4, 722], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 1006],
   "ship.py": [5, 570], "retro.py": [5, 809], "status.py": [5, 360],
@@ -201,14 +201,18 @@ describe("cofleet: its files", () => {
     for (const name of fs.readdirSync(path.join(CLI, "schemas"))) closed(JSON.parse(read(`cli/schemas/${name}`)), name);
 
     const { properties } = JSON.parse(read("cli/schemas/report.schema.json"));
-    for (const rel of ["agents/blind-critic.md", "skills/cross-review/prompts/review.md"]) {
+    // The CLI knows which snapshot it gave to a model that it started, so only the critic of the host is asked for the token.
+    const { view_token: _, ...asked } = properties;
+    for (const [rel, keys] of [["agents/blind-critic.md", properties], ["skills/cross-review/prompts/review.md", asked]]) {
       const text = read(rel);
-      const form = JSON.parse(text.slice(text.indexOf('{"view_token"'), text.lastIndexOf('"reason":""}]}') + '"reason":""}]}'.length));
-      assert.deepEqual(Object.keys(form).sort(), Object.keys(properties).sort(), rel);
+      const form = JSON.parse(text.slice(text.search(/^\{"/m), text.lastIndexOf('"reason":""}]}') + '"reason":""}]}'.length));
+      assert.deepEqual(Object.keys(form).sort(), Object.keys(keys).sort(), rel);
       for (const list of ["findings", "prior_dispositions", "not_checked"]) {
         assert.deepEqual(Object.keys(form[list][0]).sort(), Object.keys(properties[list].items.properties).sort(), `${rel}: ${list}`);
       }
     }
+    for (const name of ["review", "delta", "dispute"]) assert.doesNotMatch(read(`skills/cross-review/prompts/${name}.md`), /view_token/, name);
+    assert.match(read("skills/cross-review/prompts/dispute.md"), /of the form that you were given, with all of its keys/, "the critic of the host reads it too");
   });
 
   test("the critic and the skills are short, and the skills lead to files that are there", () => {

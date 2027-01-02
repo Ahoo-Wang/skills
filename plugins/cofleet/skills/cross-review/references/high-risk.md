@@ -185,7 +185,8 @@ Whose word it is counts as well:
 A file that goes back to the code in which something was found opens the finding again, also when the rest of the change
 stays as it is now.
 
-What a run with `token_mismatch` found is kept in its receipt, and holds nothing: nobody knows which code it is about.
+A run of the CLI ended with `token_mismatch` only in older versions, which had the model copy the token of its snapshot. What
+such a run found is kept in its receipt, and still holds nothing: nobody knows which code it is about.
 
 ### When a finding is disputed
 

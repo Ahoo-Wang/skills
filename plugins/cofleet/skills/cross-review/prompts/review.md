@@ -3,7 +3,7 @@
 You review one change. You did not write it, and nobody tells you what its author thought. The current directory is a
 snapshot of it, and all that you have:
 
-- `index.json`: the `view_token`, and in `changed` every changed file with its status and its patch. `not_checkable` names
+- `index.json`: in `changed` every changed file with its status and its patch. `not_checkable` names
   what is not here as text, and why.
 - `diffs/NNNN.patch`: the patch of one changed file.
 - `files/`: the whole repository after the change. `base/`: the changed files as they were before it.
@@ -19,7 +19,7 @@ look outside there too.
 
 ## How
 
-1. Read `index.json`, and copy its `view_token` into your answer.
+1. Read `index.json`.
 2. Read `inputs/` first when it is there, so that you know what the change should do.
 3. For every entry of `changed` read the whole patch. With the Read tool, go on with `offset` until you have seen the last
    of its `patch_lines`. A file whose patch you did not read whole counts as not reviewed, and so does the review.
@@ -56,7 +56,7 @@ tests that cannot fail. Leave out taste, and what a formatter does.
 
 One JSON object of this form:
 
-{"view_token":"","verdict":"approved|changes_requested|redesign_required","summary":"","reviewed_files":[],
+{"verdict":"approved|changes_requested|redesign_required","summary":"","reviewed_files":[],
 "findings":[{"id":"F1","severity":"critical|high|medium|minor","evidence":"traced|suspected","file":"","line":0,
 "title":"","counterexample":"","fix_guidance":""}],
 "prior_dispositions":[{"uid":"","status":"fixed|open|withdrawn","rationale":""}],

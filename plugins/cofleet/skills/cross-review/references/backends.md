@@ -106,7 +106,8 @@ daemon: each review spawns a fresh stdio JSON-RPC v2 session and tears down its 
 | 69 | `backend_missing` | install the program, or put it into an absolute entry of `PATH` |
 | 69 | `rate_limited`, `api_error` | read what the program said: when it is not signed in, the user has to do that. Otherwise wait, and try it again |
 | 69 | `state_unwritable` | the message names the directory. When `COFLEET_STATE_DIR` is set but empty, unset it |
-| 70 | `unread_files`, `no_result`, `schema_invalid`, `token_mismatch` | run it once more. For a large change split it, or give it more budget |
+| 70 | `unread_files`, `no_result`, `schema_invalid` | run it once more. For a large change split it, or give it more budget |
+| 70 | `token_mismatch` | only from `--import-host-report`: nothing was recorded; see [The critic of the host](./high-risk.md#the-critic-of-the-host) |
 | 70 | `budget_exhausted` | raise `--max-usd` with the user's word, or split the change |
 | 70 | `model_mismatch`, `model_unconfirmed` | the answer came from another model than the one that was asked for; look at `--model` and the settings |
 | 70 | `effort_mismatch` | the model does not have the effort that was asked for: name another one |

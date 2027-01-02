@@ -476,7 +476,7 @@ class ClaudeBackend:
         """Never --resume: a review that remembers is not blind. The prompt goes to stdin, so ps does not show it."""
         check_settings_root(request.view)
         binary, env = self._binary(), child_env()
-        form = {key: value for key, value in request.report_schema.items() if key != "$schema"}
+        form = backends.report_form(request.report_schema)
         argv = [
             binary, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
             "--json-schema", json.dumps(form, separators=(",", ":")),
@@ -517,17 +517,16 @@ class ClaudeBackend:
         if not isinstance(report, dict):
             out.problems.append(("no_result", "the result holds no report"))
             return
+        report = dict(report, view_token=view.token)  # it was started in this snapshot, so the CLI says so and does not ask
         wrong = schema.check(report, "report.schema.json")
         if wrong:
             out.problems.append(("schema_invalid", "; ".join(wrong[:5])))
             return
         out.report = report
-        self._compare(seen, view, request, out)
+        self._compare(seen, request, out)
 
-    def _compare(self, seen: _Stream, view: ViewIndex, request: RunRequest, out: ReadResult) -> None:
-        """Whether the answer is about this snapshot, from the model that was asked, and after it had read everything."""
-        if out.report["view_token"] != view.token:
-            out.problems.append(("token_mismatch", "the report is not about this snapshot"))
+    def _compare(self, seen: _Stream, request: RunRequest, out: ReadResult) -> None:
+        """Whether the answer is from the model that was asked, and after it had read everything."""
         if out.model is None:
             out.problems.append(("model_unconfirmed", "the stream does not name one model: %s" % sorted(seen.models)))
         elif request.model and not is_same_model(request.model, out.model):

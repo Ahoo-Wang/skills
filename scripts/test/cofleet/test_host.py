@@ -62,6 +62,12 @@ class Settle(TempCase):
         self.assertEqual(self.settle("redesign_required", advice), ("redesign_required", [False, True]), "one that blocks is added")
         self.assertEqual(self.settle("redesign_required", finding()), ("redesign_required", [True]))
 
+    def test_what_was_found_in_another_snapshot_is_kept_and_holds_nothing(self):
+        for code, blocking in (("token_mismatch", []), ("unread_files", [True])):
+            found = report("changes_requested", [finding()])
+            outcome, kept, index = review._judge([(code, "why")], found, "s-" + "0" * 16, (), {"src/a.py"}, False)
+            self.assertEqual((outcome, kept["findings"][0]["id"], [entry["blocking"] for entry in index]), ("invalid", "F1", blocking), code)
+
 
 class NamedFiles(TempCase):
     """Which changed files a report names, however it spells them."""
@@ -276,6 +282,21 @@ class Host(RepoCase):
         self.export()
         ran = self.bring(code=70, token="1" * 32)
         self.assertEqual((ran.error, ran.done["receipt"]), ("token_mismatch", None))
+        self.assertTrue(os.path.isdir(self.view))
+
+    def test_an_answer_that_names_no_snapshot(self):
+        """The CLI puts the token into the reports of its own runs alone. The critic of the host has to bring it."""
+        self.export()
+        path = self.answer()
+        with open(path, encoding="utf-8") as handle:
+            said = json.load(handle)
+        del said["view_token"]
+        self.put(path, json.dumps(said))
+        for run in (("--run", self.run_id), ()):
+            ran = self.ok(*IMPORT, path, *run, *FAMILY, code=70)
+            self.assertEqual((ran.error, ran.done["receipt"]), ("schema_invalid", None), run)
+            self.assertIn("lacks view_token", ran.err)
+        self.assertEqual(self.receipts().states, {self.run_id: "running"})
         self.assertTrue(os.path.isdir(self.view))
 
     def test_each_run_takes_one_report(self):
