@@ -260,6 +260,8 @@ def _validate_one_op(idx: int, op: dict, contract: Contract, root: str, sim: dic
     elif kind == "chmod":
         if _sim_kind(root, op["path"], sim) not in for_chmod:
             raise SwarmError("usage", "requested_operations[%d]: chmod requires an existing regular file: %s" % (idx, op["path"]))
+        _mark_parent_dirs(root, op["path"], sim)
+        sim[op["path"]] = "file"
 
 
 def validate_operations(ops: list, contract: Contract, repo_root: str, is_before: bool = False) -> tuple:

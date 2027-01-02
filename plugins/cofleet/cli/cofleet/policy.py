@@ -345,11 +345,11 @@ class Lineage:
         return self._apart([r for r in self.approvals() if r["body"]["family"] in NAMED - {family} and self._is_wanted(r)], family)
 
     def looks(self) -> list:
-        """The one blind look of each other family than Claude at another tree of this work, which stands here too. Each file that makes the risk high
-        has to be among those that it read, and who asked for changes without naming any has approved nothing. What it found holds by itself."""
+        """One blind look of each non-Claude family at another tree: must cover >= 1 file and every currently risky live path."""
         risky = {reason.partition(": ")[2] for reason in self.situation.floor[1]}.intersection(change["path"] for change in self.now["changed"])
-        found = [look for look in map(self.blind_anchor, sorted(NAMED - {"claude"})) if look and not self.same_tree(look)
-                 and risky <= {change["path"] for change in look["subject"]["changed"]} - {gap["path"] for gap in look["body"]["coverage"]["not_checkable"]}
+        gone = {c["path"] for c in self.now["changed"] if c["status"] == "D"}
+        found = [look for look in map(self.blind_anchor, sorted(NAMED - {"claude"})) if look and not self.same_tree(look) and look["body"]["coverage"]["covered"] > 0
+                 and risky <= {c["path"] for c in look["subject"]["changed"] if c["status"] != "D" or c["path"] in gone} - {g["path"] for g in look["body"]["coverage"]["not_checkable"]}
                  and (look["body"]["outcome"] == "approved" or any(entry["blocking"] for entry in look["body"]["finding_index"]))]
         return self._apart(found, "claude")
 

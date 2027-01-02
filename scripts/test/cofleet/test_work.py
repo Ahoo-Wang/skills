@@ -2700,6 +2700,37 @@ class NativeConfinementTests(sup.RepoCase):
         self.assertFalse(os.path.exists(os.path.join(self.repo, "src/old.py")))
         self.assertTrue(os.path.exists(os.path.join(self.repo, "src/b.py")))
 
+    def test_rename_rotation_preserves_all_files_without_dropping_reused_rename(self):
+        from cofleet import work, work_ops
+        for name, text in (("current", "CUR"), ("staged", "STG"), ("latest", "LAT")):
+            self.put(os.path.join(self.repo, "src/" + name), text)
+        cpath = self.put("c-rot.json", json.dumps({"allowed_paths": ["src/"]}))
+        contract, _ = work_ops.load_contract(cpath)
+        ops = [
+            {"op": "rename", "src": "src/current", "dst": "src/backup"},
+            {"op": "rename", "src": "src/backup", "dst": "src/archive"},
+            {"op": "rename", "src": "src/staged", "dst": "src/current"},
+            {"op": "rename", "src": "src/current", "dst": "src/backup"},
+            {"op": "rename", "src": "src/latest", "dst": "src/current"},
+        ]
+        applied, violations, errors = work._apply_requested_ops(contract, "```cofleet-ops\n" + json.dumps(ops) + "\n```", self.repo, True)
+        self.assertEqual((violations, errors), ([], []))
+        self.assertEqual(len(applied), 5)
+        for name, expected in (("archive", "CUR"), ("backup", "STG"), ("current", "LAT")):
+            with open(os.path.join(self.repo, "src/" + name), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), expected, name)
+
+    def test_preflight_rejects_impossible_chmod_file_vs_dir_in_either_order(self):
+        from cofleet import base, work_ops
+        self.put(os.path.join(self.repo, "src/old.py"), "x = 1\n")
+        cpath = self.put("c-chmod-dir.json", json.dumps({"allowed_paths": ["src/"]}))
+        contract, _ = work_ops.load_contract(cpath)
+        chmod_op = {"op": "chmod", "path": "src/tool", "mode": "0755"}
+        rename_op = {"op": "rename", "src": "src/old.py", "dst": "src/tool/main.py"}
+        for seq in ([chmod_op, rename_op], [rename_op, chmod_op]):
+            with self.assertRaises(base.SwarmError):
+                work_ops.validate_operations(seq, contract, self.repo, is_before=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3004,6 +3004,29 @@ class OneLook(unittest.TestCase):
         self.assertEqual([n for n in found.notes if n.startswith("arbitrated: ")],
                          ["arbitrated: %s (high, raised by openai) withdrawn by claude in %s" % (uid, ruling["id"])])
 
+    def test_deleted_risky_file_restored_later_and_zero_covered_look_do_not_count(self):
+        # F2: db/schema.sql deleted in tree 1, restored as M in tree 2 -> look does not count as having read it.
+        h1 = History(is_final=True)
+        about1 = subject(1, files=("db/schema.sql", "src/a.py"))
+        about1["changed"][0]["status"] = "D"
+        about2 = subject(2, files=("db/schema.sql", "src/a.py"))
+        h1.review(about1, risk="high")
+        h1.review(about1, risk="high", **SecondDelta.CODEX)
+        h1.review(about2, mode="delta", risk="high")
+        now1 = situation(h1, about2, floor=("high", ["surface: db/schema.sql"]), codex_enabled=True)
+        self.assertIn("second_family_missing", [h.code for h in evaluate(now1).holds])
+        # Still deleted in tree 2 -> look stands.
+        about2_d = subject(2, files=("db/schema.sql", "src/a.py"))
+        about2_d["changed"][0]["status"] = "D"
+        h1.review(about2_d, mode="delta", risk="high")
+        self.assertNotIn("second_family_missing", [h.code for h in evaluate(situation(h1, about2_d, floor=("high", ["surface: db/schema.sql"]), codex_enabled=True)).holds])
+        # F3: Claude-authored routine change where Codex covered 0 files (not_checkable only) cannot carry over.
+        h2 = History(is_final=True)
+        r_codex = h2.review(subject(1, files=("src/bundle.js",)), authors=("claude",), not_checkable=("src/bundle.js",), **SecondDelta.CODEX)
+        r_codex["body"]["coverage"]["covered"] = 0
+        h2.review(subject(2, files=("src/bundle.js",)), authors=("claude",), mode="delta")
+        self.assertIn("review_missing", holds(h2, subject(2, files=("src/bundle.js",)), codex_enabled=True))
+
 
 if __name__ == "__main__":
     unittest.main()

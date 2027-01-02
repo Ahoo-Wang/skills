@@ -588,18 +588,16 @@ def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, terms_dig
 
 
 def _apply_requested_ops(contract: work_ops.Contract, model_text: str, repo_root: str, can_apply: bool) -> tuple:
-    """Validate and (when run succeeded cleanly within scope) apply data-only requested_operations atomically, each of the contract's only once."""
+    """Validate and (when run succeeded cleanly within scope) apply data-only requested_operations atomically, skipping untouched replays."""
     try:
-        model_ops = work_ops.extract_model_operations(model_text) if can_apply else []
-        all_ops = list(contract.requested_operations) + [op for i, op in enumerate(model_ops) if op not in contract.requested_operations and op not in model_ops[:i]]
-        if not all_ops:
-            return [], [], []
-        validated, op_violations = work_ops.validate_operations(all_ops, contract, repo_root)
-        if op_violations:
-            return [], op_violations, []
-        if not can_apply:
-            return [], [], []
-        return work_ops.apply_operations(validated, repo_root), [], []
+        all_ops = list(contract.requested_operations)
+        for op in work_ops.extract_model_operations(model_text) if can_apply else ():
+            paths = {op.get("path"), op.get("src"), op.get("dst")} - {None}
+            hit = next((i for i in range(len(all_ops) - 1, -1, -1) if all_ops[i] == op), None)
+            if hit is None or any(paths & ({p.get("path"), p.get("src"), p.get("dst")} - {None}) for p in all_ops[hit + 1:]):
+                all_ops.append(op)
+        validated, op_violations = work_ops.validate_operations(all_ops, contract, repo_root) if all_ops else ([], [])
+        return (work_ops.apply_operations(validated, repo_root) if can_apply and validated and not op_violations else []), op_violations, []
     except SwarmError as error:
         return [], [], [(error.code, str(error))]
     except OSError as error:
