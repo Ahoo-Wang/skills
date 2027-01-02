@@ -676,7 +676,7 @@ class WorkTests(sup.RepoCase):
             "schema_version": 1, "run_id": "i-deadbeef00000001", "worktree_id": wt_id,
             "worktree_path": os.path.realpath(self.repo), "contract_sha256": "0" * 64,
             "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
-            "pre_state": {}, "session_id": "sess-crashed-99", "started_ns": 123,
+            "pre_state": {}, "session_id": "sess-crashed-99", "started_ns": 123, "restricted": True,
         })
         self.put(os.path.join(self.repo, "src/app.py"), "half-written crash\n")
         self.fake_work_claude(writes={"src/app.py": "after = 1\n"})
@@ -696,7 +696,7 @@ class WorkTests(sup.RepoCase):
             "schema_version": 1, "run_id": "i-deadbeef00000002", "worktree_id": wt_id,
             "worktree_path": os.path.realpath(self.repo), "contract_sha256": "0" * 64,
             "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
-            "pre_state": {}, "session_id": "sess-crashed-100", "started_ns": 124,
+            "pre_state": {}, "session_id": "sess-crashed-100", "started_ns": 124, "restricted": True,
         })
         rec_clean = self.ok("implement", "--contract", contract, "--prompt", prompt, "--json")
         self.assertEqual(rec_clean.result()["outcome"], "ok")
@@ -711,7 +711,7 @@ class WorkTests(sup.RepoCase):
         record = work_ops.save_work_run(store, run_id, dict({
             "schema_version": 1, "run_id": run_id, "worktree_id": work._worktree_id(self.repo), "worktree_path": os.path.realpath(self.repo),
             "contract_sha256": digest, "pre_state": {path: list(mark) for path, mark in (pre_state or {}).items()},
-            "session_id": session, "started_ns": started,
+            "session_id": session, "started_ns": started, "restricted": True,
         }, **contract, **more))
         if events is not None:
             init = {"type": "system", "subtype": "init", "session_id": session, "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []}
@@ -904,7 +904,7 @@ class WorkTests(sup.RepoCase):
         self.assertEqual((body["outcome"], body["reasons"], body["cleanup"]), ("invalid", ["cleanup_unconfirmed"], "unconfirmed"))
         self.assertEqual((body["applied_operations"], self.git("status", "--porcelain")), ([], ""), "neither its operations nor those of the contract")
         [run] = work_ops.load_work_runs(store)
-        self.assertEqual((run["run_id"], run["cleanup"], run["session_id"]), (receipt["id"], "unconfirmed", "sess-impl-001"))
+        self.assertEqual((run["run_id"], run["cleanup"], run["session_id"], run["restricted"]), (receipt["id"], "unconfirmed", "sess-impl-001", True))
         self.assertNotIn("--continue-run", said)
 
         # Its group is gone and the worktree is clean, and still nobody knows whether it is over.
@@ -997,6 +997,7 @@ class WorkTests(sup.RepoCase):
         for field, values in (
             ("run_id", ("i-1111111111111111", None)), ("worktree_id", (None, 1)), ("pre_state", (None, [], {"a": "x"}, {"a": None})),
             ("pgid", ("12", None, True, 1.5, 0, -1, 2**31)), ("started_ns", ("1", None)), ("session_id", (1, ["x"])),
+            ("restricted", (None, 1, 0, "true")),
         ):
             for value in values:
                 self.put(path, json.dumps(dict(own, **{field: value})))
@@ -1021,8 +1022,9 @@ class WorkTests(sup.RepoCase):
             check("one that may not be read")
             os.unlink(path)
 
-        # Before there is a child the record has no pgid, and one that another run has just deleted is no secret of anybody.
-        self.put(path, json.dumps({key: value for key, value in own.items() if key != "pgid"}))
+        # Before there is a child the record has no pgid, an older one does not say whether its run was restricted, and one that another run
+        # has just deleted is no secret of anybody.
+        self.put(path, json.dumps({key: value for key, value in own.items() if key not in ("pgid", "restricted")}))
         corrupt, listdir = [], os.listdir
         self.assertEqual([one["run_id"] for one in work_ops.load_work_runs(store, corrupt)], ["i-1111111111111111", "i-2222222222222222"])
         with mock.patch.object(os, "listdir", lambda folder: [*listdir(folder), "i-3333333333333333.json"]):
@@ -2531,6 +2533,52 @@ class NativeConfinementTests(sup.RepoCase):
         silent = work._WorkStream(self.repo, frozenset(work.IMPLEMENT_TOOLS))
         self.assertEqual(work._isolation_problems(silent, True), [("isolation_violation", "the session did not report its tools")])
         self.assertEqual(work._isolation_problems(silent, False), [], "it ended before it could say anything, and did nothing")
+
+    def test_legacy_unconfined_crashed_work_run_blocks_recovery_and_continuation(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        prompt = self.put("p-leg.md", "Work.\n")
+        contract = self.put("c-leg.json", json.dumps({"allowed_paths": ["src/"]}))
+        store = receipts.Store(sup.REPO_ID)
+
+        self.fake_work_claude(session_id="sess-legacy-up", writes={"src/app.py": "x = 1\n"}, sleep=5)
+        timed = self.swarm("implement", "--contract", contract, "--prompt", prompt, COFLEET_TEST_TIMEOUT="3")
+        self.assertEqual(timed.code, 124, str(timed))
+        prev_id = self.receipts().of("implement")[-1]["id"]
+        self.git("checkout", "--", "src/app.py")
+
+        legacy_id = "i-legacy0000000001"
+        rec_path = work_ops.save_work_run(store, legacy_id, {
+            "schema_version": 1, "run_id": legacy_id, "worktree_id": work._worktree_id(self.repo),
+            "worktree_path": os.path.realpath(self.repo), "contract_sha256": work_ops.load_contract(contract)[0].digest,
+            "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
+            "pre_state": {}, "session_id": "sess-legacy-up", "started_ns": 999, "cleanup": "confirmed",
+        })
+        outside = self.put("outside-secret.txt", "secret\n")
+        self.put(store.log_path(legacy_id), "".join(json.dumps(ev) + "\n" for ev in (
+            {"type": "system", "subtype": "init", "session_id": "sess-legacy-up", "tools": list(work.IMPLEMENT_TOOLS), "mcp_servers": []},
+            {"type": "assistant", "session_id": "sess-legacy-up", "parent_tool_use_id": None, "message": {
+                "id": "m1", "role": "assistant", "model": "claude-opus-5-6",
+                "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": outside}}],
+            }},
+            {"type": "user", "session_id": "sess-legacy-up", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": False, "content": "secret"},
+            ]}},
+        )), 0o600)
+
+        wt2 = os.path.join(self.tmp, "wt-leg-2")
+        self.git("worktree", "add", "-q", "-b", "feat/leg2", wt2, "main")
+        self.fake_work_claude(writes={"src/app.py": "x = 2\n"})
+        before_calls = len(self.calls())
+
+        for extra in ((), ("--recover-crashed",), ("--continue-run", prev_id), ("--continue-run", prev_id, "-C", wt2)):
+            refused = self.swarm("implement", "--contract", contract, "--prompt", prompt, *extra)
+            self.assertEqual((refused.code, refused.error), (70, "isolation_violation"), (extra, str(refused)))
+            self.assertTrue(os.path.isfile(rec_path), extra)
+        self.assertEqual(len(self.calls()), before_calls, "no Claude session was launched")
+
+        os.unlink(rec_path)
+        self.ok("implement", "--contract", contract, "--prompt", prompt)
 
 
 if __name__ == "__main__":

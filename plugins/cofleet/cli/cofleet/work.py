@@ -661,14 +661,16 @@ def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contrac
     log, tools = store.log_path(rid), frozenset(IMPLEMENT_TOOLS)
     seen = _read_work_stream(log, repo.root, tools) if os.path.isfile(log) else _WorkStream(repo.root, tools)
     touched = sorted({*work_ops.diff_worktree_state(repo, before), *seen.written_paths})
-    problems = _isolation_problems(seen, False) + work_ops.crashed_scope(orphan, touched, contract)
+    unconfined = [] if orphan.get("restricted") is True else [("isolation_violation", "it started without --restricted")]
+    problems = unconfined + _isolation_problems(seen, False) + work_ops.crashed_scope(orphan, touched, contract)
     if problems:
         raise SwarmError(problems[0][0], "implement run %s did not end cleanly (%s); inspect the worktree, then delete %s to go on without that run" % (
             rid, "; ".join(text for _, text in problems), record))
     return before
 
 
-def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state: dict, contract: work_ops.Contract, recover_crashed: bool) -> tuple:
+def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state: dict, contract: work_ops.Contract, recover_crashed: bool,
+                             resume_session: str | None = None) -> tuple:
     """(what to compare with afterwards, the records of the runs that did not end cleanly). With --recover-crashed that is the state before
     the first of them, so that its edits count too. The records stay for now: until the new run has one, they alone hold that state. One
     that nobody can read may be of any worktree, so it stops them all, and only who looks into it can tell whether that run has ended."""
@@ -677,6 +679,10 @@ def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state:
     if corrupt:
         raise SwarmError("corrupt_receipt", "%s; make sure that no implement run goes on, and inspect the worktrees. Then make readable what may not be "
                          "read, or delete a single record that is broken, but never the whole folder" % "; ".join(corrupt))
+    unconfined = {run.get("session_id"): run["run_id"] for run in runs if run.get("restricted") is not True}
+    if resume_session in unconfined.keys() - {None}:  # of any worktree: what that run has read goes along with its session
+        raise SwarmError("isolation_violation", "cannot continue session %s: implement run %s used it without --restricted and did not end cleanly; "
+                         "begin anew without --continue-run" % (resume_session, unconfined[resume_session]))
     orphans = sorted((run for run in runs if run["worktree_id"] == _worktree_id(repo.root)), key=lambda run: run.get("started_ns", 0))
     states = [_state_before(repo, store, orphan, contract) for orphan in orphans]
     loose = [run["run_id"] for run in orphans if run.get("cleanup", "confirmed") != "confirmed"]  # a run that crashed says nothing of it
@@ -843,7 +849,7 @@ def _start_work_run(store: receipts.Store, repo: gitio.Repo, wt_id: str, run_id:
         "schema_version": 1, "run_id": run_id, "worktree_id": wt_id, "worktree_path": os.path.realpath(repo.root),
         "contract_sha256": contract.digest, "pre_state": {k: list(v) for k, v in pre_state.items()},
         "contract": {"allowed_paths": list(contract.allowed_paths), "forbidden_paths": list(contract.forbidden_paths)},
-        "session_id": resume_session, "started_ns": base.now_ns(),
+        "session_id": resume_session, "started_ns": base.now_ns(), "restricted": True,
     }
 
     def note(**learned) -> None:
@@ -932,7 +938,7 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     limits, contract, prompt_raw, design_raw, arch_rec, backend, resume_session, cont_index, pre_state = _prepare_implement(
         repo, store, settings, order,
     )
-    pre_state, orphans = _check_crashed_work_runs(repo, store, pre_state, contract, order.recover_crashed)
+    pre_state, orphans = _check_crashed_work_runs(repo, store, pre_state, contract, order.recover_crashed, resume_session)
     if pre_state and not order.continue_run:
         say("cofleet: note: worktree has %d pre-existing uncommitted path(s); tracking delta" % len(pre_state))
     pre_state = _prove_red(repo, contract, order, pre_state, bool(order.continue_run or (orphans and order.recover_crashed)))

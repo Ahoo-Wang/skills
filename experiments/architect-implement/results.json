@@ -78,9 +78,9 @@
   },
   {
     "date": "2027-01-02",
-    "skill": "b9e68695761d",
+    "skill": "cc2dd7fb90d0",
     "change": "owner",
-    "why": "Document in architect-implement/SKILL.md that implement now launches Claude Code with native --restricted confinement alongside --permission-mode acceptEdits (design a-a874ccdf25a9b745), so edits under .git/ and .claude/ are refused by Claude Code and made by the host directly. No rule was removed.",
+    "why": "Document in architect-implement/SKILL.md that implement now launches Claude Code with native --restricted confinement alongside --permission-mode acceptEdits (design a-a874ccdf25a9b745): Claude Code's Edit and Write tools refuse paths under .git/ and .claude/ while contract-authorized cofleet-ops run separately in Python (never under .git/, and under .claude/ only if opened by the contract, so hosts exclude .claude/ from contracts when host-only), and interrupted pre-upgrade work-runs/ records without restricted: true fail closed with isolation_violation rather than auto-recovering or continuing. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/100"
   }
 ]
