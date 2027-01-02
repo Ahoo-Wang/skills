@@ -47,11 +47,11 @@ def _tool(name: str, title: str, description: str, names: tuple, meta: dict) -> 
 
 TOOLS = (
     _tool("open_dashboard", "Open the CoFleet dashboard", "Open the CoFleet dashboard of a repository in the side pane: what waits for a decision, the lanes "
-          "with their runs and next steps, open findings, gates and spend. It only reads.", ("cwd", "base", "redact"),
+          "with their runs and next steps, open findings and spend. It only reads.", ("cwd", "base", "redact"),
           {"ui": {"resourceUri": UI_URI},
            "com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "CoFleet", "hideFloatingComposer": True}]}}),
     _tool("show_summary", "Show a CoFleet summary", "Show a small card in the chat with how the CoFleet lanes of a repository stand: decisions, active runs, "
-          "lanes, open blockers and the gate pass rate. It only reads.", ("cwd", "base", "redact"), {"ui": {"resourceUri": UI_URI}}),
+          "lanes and open blockers. It only reads.", ("cwd", "base", "redact"), {"ui": {"resourceUri": UI_URI}}),
     _tool("read_live", "Read the live runs", "The runs that go on, for the dashboard, which asks every few seconds.", ("cwd", "redact"), APP_ONLY),
     _tool("read_dashboard", "Read the dashboard", "All that the dashboard shows, read anew for it.", ("cwd", "base", "redact", "force"), APP_ONLY),
 )
@@ -148,22 +148,6 @@ def _failed(error: Exception) -> dict:
 def _newest_ns(store: receipts.Store) -> int | None:
     """When the last receipt was written, by the names of the files alone. A waiver or a PR that was shipped is news too, and no run tells of these."""
     return _newest_ns_in(store.folder)
-
-
-def _percentile(ordered: list, percent: int) -> int | None:
-    """By the nearest rank, as `retro` has it."""
-    return ordered[max(0, -(-percent * len(ordered) // 100) - 1)] if ordered else None
-
-
-def _evidence(store: receipts.Store) -> dict:
-    """How the gates went and how often the user has let something go. Only a gate that gave an answer says how long one takes."""
-    ledger = store.load()
-    gates = [receipt["body"] for receipt in ledger.of("gate")]
-    timed = sorted(body["duration_ms"] for body in gates if body["outcome"] in ("passed", "failed"))
-    return {
-        "gate_runs": len(gates), "gate_passed": sum(1 for body in gates if body["outcome"] == "passed"),
-        "gate_ms_p50": _percentile(timed, 50), "gate_ms_p95": _percentile(timed, 95), "waivers": len(ledger.of("waiver")),
-    }
 
 
 # Reading once for all who ask
@@ -280,7 +264,7 @@ class Server:
         repo, store, settings = self._place(folder)
         newest = _newest_ns(store)  # before the rest, so that what is written meanwhile is still news at the next look
         payload = dashboard.examine(repo, store, settings, base_ref, redact)
-        return {"dashboard": payload, "evidence": dict(_evidence(store), newest_receipt_ns=newest)}
+        return {"dashboard": payload, "evidence": {"waivers": len(store.load().of("waiver")), "newest_receipt_ns": newest}}
 
     def _resolve_folder(self, given: str | None) -> str:
         """Resolve `cwd`, remembering the first confirmed git default when omitted so repeated polls never spawn git or switch repos mid-session."""

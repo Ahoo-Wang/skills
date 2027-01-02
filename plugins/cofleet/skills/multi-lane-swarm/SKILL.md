@@ -104,8 +104,8 @@ Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
    leaving half-finished branches).
 5. **Auto-discovered gates are advisory:** where the base declares no `.cofleet.json`, discovered `auto` gates never hold
    `verify`/`ship` (no waiver needed); run targeted module tests (or explicit `gate --id <name>`) and let CI enforce the full
-   suite. Propose a minimal [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates) once only when `retro`
-   flags `first_push_green_rate` / `recurring_gate_escape` or the user asks for hard local gates. Nothing else has to be set up.
+   suite. Propose a minimal [`.cofleet.json`](../cross-review/references/workflow.md#declare-the-gates) once, and only when
+   the user asks for hard local gates. Nothing else has to be set up.
 
 ## 4. Leases, channels, and resource caps
 

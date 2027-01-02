@@ -394,6 +394,18 @@ class Sums(Board):
         self.crash(self.repo)
         self.assertEqual(self.spend(), (1.5, 0, 2, True))
 
+    def test_a_gate_that_was_killed_has_spent_nothing(self):
+        """It leaves its lock behind as any run does, but it has asked no model, so the sum is still all that there is."""
+        self.review(cost=1.5)
+        name = "g-" + "d" * 16
+        with self.store.locked():
+            run = self.store.begin(name)
+            runs.note(run, root=self.repo, kind="gate", gate_id="unit", scope="head", branch="feat/x")
+        os.close(run.descriptor)  # as the kernel does it for a process that dies: the lock is let go, and its file stays
+        [row] = self.board()["live"]["runs"]
+        self.assertEqual((row["run_id"], row["kind"], row["state"]), (name, "gate", "crashed"))
+        self.assertEqual(self.spend(), (1.5, 0, 0, False))
+
     def test_a_receipt_that_nobody_can_read(self):
         self.review(cost=1.5)
         path = self.spoil()

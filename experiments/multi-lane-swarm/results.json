@@ -124,5 +124,12 @@
     "change": "owner",
     "why": "Add pre-converge discipline to multi-lane-swarm/SKILL.md: any lane whose scope rests on an audit claim not yet settled by cofleet.py architect --mode converge gets no edits, no implement runs, and no gate slots, while claim checks and independent lanes continue (194/200 lines). No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/97"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "49808b6114c6",
+    "change": "owner",
+    "why": "Remove recurring_gate_escape retro-driven gate proposal trigger from multi-lane-swarm/SKILL.md (PR 1 of 2 removing local shadow-CI gates, design a-033fc4440d1c219c), proposing .cofleet.json only when the user explicitly asks for hard local gates. Rule removed on purpose: proposing local gates automatically on recurring_gate_escape.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/102"
   }
 ]

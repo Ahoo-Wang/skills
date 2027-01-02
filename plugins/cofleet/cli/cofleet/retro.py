@@ -20,15 +20,10 @@ LOCAL_SLUGS = ("originless-", "local-")
 CHURN_ROUNDS = 4
 MIN_GREEN_SAMPLE = 5
 MIN_WAIVER_SAMPLE = 5
-MIN_GATE_SAMPLE = 5
-GATE_FAIL_THRESHOLD = 0.30
-WAIVER_ALERT_HOLDS = ("gates_missing", "coverage_gap")
 CANARY_PRS = 10  # merged PRs of each version, below which a comparison says nothing
 GREEN_DROP = 5  # percentage points, whole so that nothing is rounded
-ESCAPE_WINDOW, ESCAPE_LIMIT = 20, 2  # of so many merged PRs, so many that CI has failed although the gates had passed here
-# A run with one of these gave no answer. The last three are of gates; one that "failed" did say something about the change.
-NON_OK_OUTCOMES = frozenset(("timeout", "invalid", "backend_failed", "interrupted", "scope_violation", "conflict", "mutated", "spawn_failed"))
-STAGES = ("architect", "implement", "review", "gate")
+NON_OK_OUTCOMES = frozenset(("timeout", "invalid", "backend_failed", "interrupted", "scope_violation"))  # a run with one of these gave no answer
+STAGES = ("architect", "implement", "review")
 RUN_KINDS = frozenset(STAGES)
 PAID_KINDS = ("review", "architect", "implement")
 STORED = ("core", "delivery", "corrupt", "places", "bad_places")  # the lists that `_load_store` gives, in this order
@@ -343,14 +338,8 @@ def _run_stats(bodies: list) -> tuple:
 
 
 def _stage_metrics(core: list) -> tuple:
-    """(share of all runs that ran out of time, the numbers of each stage). A gate that failed gave an answer, and not the one that is wanted."""
+    """(share of all runs that ran out of time, the numbers of each stage)"""
     stages = {kind: _run_stats([r["body"] for r in core if r["kind"] == kind])[1] for kind in STAGES}
-    gates = [r["body"] for r in core if r["kind"] == "gate"]
-    endings = [b.get("outcome") for b in gates]
-    failed_ms = sum(ms for b in gates if b.get("outcome") != "passed"
-                    for ms in (b.get("duration_ms"),) if isinstance(ms, int) and not isinstance(ms, bool) and ms > 0)
-    stages["gate"].update(passed_runs=endings.count("passed"), failed_runs=endings.count("failed"),
-                          fail_rate=_rate(endings.count("failed"), len(gates)), failed_duration_ms=failed_ms)
     timeouts, runs = (sum(stage[key] for stage in stages.values()) for key in ("timeout_runs", "runs"))
     return _rate(timeouts, runs), stages
 
@@ -463,7 +452,6 @@ def _safety_alerts(window: list, corrupt_count: int, open_escapes: int = 0) -> l
     reasons = [reason for r in window for reason in set(r["body"].get("reasons") or ())]
     checks = [(code, reasons.count(code)) for code in ("isolation_violation", "model_mismatch", "model_unconfirmed", "effort_mismatch")] + [
         ("corrupt_receipt", corrupt_count),
-        ("gate_mutated_tree", sum(1 for r in window if r["kind"] == "gate" and r["body"].get("outcome") == "mutated")),
         ("scope_violated", sum(1 for r in window if r["kind"] == "implement" and r["body"].get("scope_violated") is True)),
         ("cleanup_unconfirmed", sum(1 for r in window if r["body"].get("cleanup") == "unconfirmed")),
     ]
@@ -476,7 +464,7 @@ def _safety_alerts(window: list, corrupt_count: int, open_escapes: int = 0) -> l
 def _timeout_alerts(window: list, cost_map: dict | None = None) -> list:
     alerts, run_count = [], len(window)
     late = [r["kind"] for r in window if r["body"].get("outcome") == "timeout"]
-    by_kind = {kind: late.count(kind) for kind in ("gate", "implement", "review", "architect") if kind in late}
+    by_kind = {kind: late.count(kind) for kind in ("implement", "review", "architect") if kind in late}
     timeout_rate = len(late) / run_count if run_count > 0 else 0.0
     if timeout_rate > 0.05:
         shares = ", ".join("%s=%d" % pair for pair in by_kind.items())
@@ -502,28 +490,6 @@ def _failure_alerts(window: list) -> list:
     return alerts
 
 
-def _has_failed(body: dict) -> bool:
-    """Whether CI has found a real failure in a merged PR. As long as other checks go on nobody knows how many there will be, but one that has
-    failed by its name is one already."""
-    failures = body["ci_real_failures"]
-    return failures > 0 if failures is not None else (body["note"] or "").startswith("failed checks: ")
-
-
-def _gate_escape_alerts(deliv: list, core=()) -> list:
-    """What CI has found in a commit although its gates had passed here. Once can happen; again, and that check belongs into a gate. The last
-    PRs are those that were merged last, in whatever order somebody has asked about them. A pass that was carried from another commit does not
-    count, and a gate whose receipt is not in `core` is taken to have run on the commit that was shipped."""
-    shipped_by_pr, forge_out, _ = _partition_delivery(deliv)
-    gate_heads = {(r["repo_id"], r["id"]): (r["subject"] or {}).get("head_sha") for r in core if r["kind"] == "gate"}
-    merged = [r for r in deliv if r["body"] is forge_out.get(_pr_key(r)) and r["body"]["terminal_state"] == "merged"]
-    last = sorted(merged, key=lambda r: (outcome._merged_ns(r), r["created_ns"]))[-ESCAPE_WINDOW:]
-    count = sum(1 for r in last if _has_failed(r["body"]) and any(sent["body"]["head_sha"] == r["body"]["final_head_sha"] and any(
-        gate_heads.get((sent["repo_id"], gid), sent["body"]["head_sha"]) == r["body"]["final_head_sha"] for gid in sent["body"]["gate_receipt_ids"])
-        for sent in shipped_by_pr.get(_pr_key(r), ())))
-    text = "%d of the last %d merged PR(s) had real CI failures after their local gates had passed" % (count, len(last))
-    return [_alert("recurring_gate_escape", text, count=count)] if count >= ESCAPE_LIMIT else []
-
-
 def _tag(prefix: str, text: str, size: int = 12) -> str:
     return "%s:%s" % (prefix, base.sha256(text.encode("utf-8", "surrogateescape"))[:size])
 
@@ -538,49 +504,8 @@ def _total_ms(bodies: list) -> int:
     return sum(ms for ms in told if isinstance(ms, int) and not isinstance(ms, bool) and ms > 0)
 
 
-def _top_counts(names: list, limit: int = 3) -> tuple:
-    """({name: count} for the top `limit` entries, formatted summary)."""
-    top = sorted(set(names), key=lambda name: (-names.count(name), name))[:limit]
-    return {name: names.count(name) for name in top}, ", ".join("%s=%d" % (name, names.count(name)) for name in top)
-
-
-def _gate_label(name: str, redact: bool) -> str:
-    return _tag("gate", name) if redact else name
-
-
-def _repo_gate_alert(rid: str, rows: list, *, all_repos: bool, redact: bool) -> dict | None:
-    failed = [r["body"] for r in rows if r["body"].get("outcome") == "failed"]
-    rate = len(failed) / len(rows) if rows else 0.0
-    if len(rows) < MIN_GATE_SAMPLE or rate <= GATE_FAIL_THRESHOLD:
-        return None
-    waste_ms = _total_ms(failed)
-    by_gate, gates_txt = _top_counts([_gate_label(b.get("gate_id") or "unknown", redact) for b in failed])
-    label = _repo_label(rid, redact) if all_repos else ""
-    where = " in %s" % label if label else ""
-    msg = "gate_fail_rate %.1f%% exceeds %d%%%s (%d/%d, %.1fm wasted; %s)" % (
-        rate * 100, int(GATE_FAIL_THRESHOLD * 100), where, len(failed), len(rows), waste_ms / 60000.0, gates_txt)
-    extra = {"repo": label} if label else {}
-    return _alert("gate_fail_rate", msg, value=round(rate, 4), count=len(failed), runs=len(rows), wasted_ms=waste_ms, by_gate=by_gate, **extra)
-
-
-def _gate_alerts(window: list, *, all_repos: bool = False, redact: bool = False) -> list:
-    """Per-repo gate failure rate so a healthy repo never masks a broken one, plus immediate spawn_failed alerts."""
-    by_repo, spawned = {}, []
-    for r in (r for r in window if r["kind"] == "gate"):
-        by_repo.setdefault(r["repo_id"], []).append(r)
-        if r["body"].get("outcome") == "spawn_failed":
-            spawned.append(_gate_label(r["body"].get("gate_id") or "unknown", redact))
-    alerts = [a for rid, rows in sorted(by_repo.items()) for a in (_repo_gate_alert(rid, rows, all_repos=all_repos, redact=redact),) if a]
-    if spawned:
-        by_gate, gates_txt = _top_counts(spawned)
-        alerts.append(_alert("gate_spawn_failed", "gate_spawn_failed=%d in safety window (%s)" % (len(spawned), gates_txt),
-                             count=len(spawned), by_gate=by_gate))
-    return alerts
-
-
-def _operational_alerts(window: list, delivery: dict, convergence: dict, cost_map: dict | None = None,
-                        *, all_repos: bool = False, redact: bool = False) -> list:
-    alerts = _timeout_alerts(window, cost_map) + _failure_alerts(window) + _gate_alerts(window, all_repos=all_repos, redact=redact)
+def _operational_alerts(window: list, delivery: dict, convergence: dict, cost_map: dict | None = None) -> list:
+    alerts = _timeout_alerts(window, cost_map) + _failure_alerts(window)
     fpg, n_fpg = delivery["first_push_green_rate"], delivery["first_push_green_sample"]
     if n_fpg >= MIN_GREEN_SAMPLE and fpg is not None and fpg < 0.80:
         alerts.append(_alert("first_push_green_rate", "first_push_green_rate %.1f%% below 80%% (n=%d)" % (fpg * 100, n_fpg), value=fpg))
@@ -590,20 +515,15 @@ def _operational_alerts(window: list, delivery: dict, convergence: dict, cost_ma
     unsynced = delivery["unsynced_shipped_prs"]
     if unsynced > 0:
         alerts.append(_alert("unsynced_shipped_prs", "%d shipped PR(s) older than 1h lack terminal outcome receipts" % unsynced, value=unsynced))
-    for hold in WAIVER_ALERT_HOLDS if convergence["waiver_sample"] >= MIN_WAIVER_SAMPLE else ():
-        rate = convergence["waiver_rate_by_hold"].get(hold)
-        if rate is not None and rate > 0.15:
-            alerts.append(_alert("waiver_rate_" + hold, "%s waiver rate %.1f%% exceeds 15%% (n=%d)" % (
-                hold, rate * 100, convergence["waiver_sample"]), value=rate))
+    gap_rate, n_work = convergence["waiver_rate_by_hold"].get("coverage_gap", 0.0), convergence["waiver_sample"]
+    if n_work >= MIN_WAIVER_SAMPLE and gap_rate > 0.15:
+        alerts.append(_alert("waiver_rate_coverage_gap", "coverage_gap waiver rate %.1f%% exceeds 15%% (n=%d)" % (gap_rate * 100, n_work), value=gap_rate))
     return alerts
 
 
 def _timeout_tips(by_kind: dict) -> list:
     """What helps depends on what ran out of time."""
     tips = []
-    if "gate" in by_kind:
-        tips.append("Raise gate timeout_sec in .cofleet.json (or pass `cofleet.py gate --timeout SEC`) and limit "
-                    "concurrent heavy builds/reviews on the host.")
     if "implement" in by_kind:
         tips.append("Split oversized implement slices or use `cofleet.py implement --continue-run` for legitimate 60m+ tasks.")
     if "review" in by_kind or "architect" in by_kind:
@@ -619,17 +539,12 @@ def _recommendations(anomalies: list) -> list:
         "backend_failed": "Run `cofleet.py doctor --live` for login and quota, and inspect the logs of the failed runs before retrying.",
         "invalid_run": "Settle the named reasons before running again: an invalid run approves nothing, however little it cost.",
         "timeout_waste_pct": "Investigate timed-out runs in logs and avoid undersized tasks/timeouts that burn tokens without a result.",
-        "first_push_green_rate": "Align target-branch .cofleet.json gates (and merged_argv) with required CI checks.",
-        "recurring_gate_escape": "Promote the CI checks that failed (the note of each outcome receipt names them) to local gates in .cofleet.json.",
+        "first_push_green_rate": "Run the checks that CI failed (the note of each outcome receipt names them) locally before the next push.",
         "churn_rounds": "Invoke cofleet.py architect before further rework and route high-risk fixes through cofleet.py implement.",
         "unsynced_shipped_prs": "Run `cofleet.py retro --sync` (or `cofleet.py outcome sync`) so merged PR telemetry stays current.",
-        "waiver_rate_gates_missing": "Fix or add target-branch .cofleet.json gates (or merged_argv) to stop recurring gate waivers.",
         "waiver_rate_coverage_gap": "Reduce oversized/binary changed files or refine prompts to eliminate recurring material coverage gaps.",
-        "gate_fail_rate": "Inspect failing gate logs (OOM, missing dependencies, or flaky tests); narrow paths or tune resources in "
-                          ".cofleet.json or set gate.max_concurrent in ~/.config/cofleet/config.json.",
-        "gate_spawn_failed": "Check that the gate executable is on PATH or declare explicit argv/merged_argv in target-branch .cofleet.json.",
         "corrupt_receipt": "Inspect corrupt receipt files listed in doctor output; never edit receipts manually.",
-        "escaped_defect": "Find the root cause of each escaped defect, add a regression test or gate for it, and record it with "
+        "escaped_defect": "Find the root cause of each escaped defect, add a regression test for it, and record it with "
                           "`cofleet.py outcome record --pr N --root-cause TEXT`.",
     }
     found = []
@@ -721,9 +636,7 @@ def evaluate(cwd: str, settings: dict, opts: RetroOptions, *, now_ns: int | None
     win_delivery = _delivery_metrics(_window_delivery_receipts(deliv_all, win_cutoff), now, known_open=known_open, synced_only=synced_only)
     anomalies = (
         _safety_alerts(window, len(raw["corrupt"]), _open_escapes(deliv_all))
-        + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery, core_all), cost_map,
-                              all_repos=opts.all_repos, redact=opts.redact)
-        + _gate_escape_alerts(deliv_all, core_all)
+        + _operational_alerts(window, win_delivery, _convergence_metrics(window + win_waivers, win_delivery, core_all), cost_map)
     )
     elsewhere = [rid for rid in _unsynced(*_partition_delivery(deliv_all)[:2], now, known_open) if rid != raw["here"]]
     result = {
@@ -756,8 +669,7 @@ def summarize(core: list, deliv: list, now_ns: int) -> dict:
     uncosted = sum(1 for body in paid if body["cost_usd"] is None and not _estimate_usd(body)[1])
     return {
         "delivery": delivery, "spend": dict(_spend_metrics(core, delivery["merged_prs"], cost_map), uncosted_runs=uncosted),
-        "anomalies": _safety_alerts(window, 0, _open_escapes(deliv)) + _operational_alerts(window, recent, friction, cost_map)
-        + _gate_escape_alerts(deliv, core),
+        "anomalies": _safety_alerts(window, 0, _open_escapes(deliv)) + _operational_alerts(window, recent, friction, cost_map),
     }
 
 
@@ -792,10 +704,8 @@ def render(report: dict) -> str:
     ]
     if report["cross_repo_unsynced_prs"]:
         rows.append("sync:       only this repository can be synced from here; %d shipped PR(s) of others are not" % report["cross_repo_unsynced_prs"])
-    rows += ["stage[%s]: runs=%d non_ok=%d timeouts=%d timeout_rate=%s p50=%sms p95=%sms%s" % (
-        name, one["runs"], one["non_ok_runs"], one["timeout_runs"], one["timeout_rate"], one["duration_ms_p50"], one["duration_ms_p95"],
-        " passed=%d failed=%d fail_rate=%s fail_time=%.1fm" % (
-            one["passed_runs"], one["failed_runs"], one["fail_rate"], one["failed_duration_ms"] / 60000.0) if name == "gate" else "")
+    rows += ["stage[%s]: runs=%d non_ok=%d timeouts=%d timeout_rate=%s p50=%sms p95=%sms" % (
+        name, one["runs"], one["non_ok_runs"], one["timeout_runs"], one["timeout_rate"], one["duration_ms_p50"], one["duration_ms_p95"])
         for name, one in report["stages"].items() if one["runs"]]
     for name, b in report["backends"].items():
         rows.append("backend[%s]: runs=%d non_ok=%d (invalid=%d timeouts=%d) blockers=%d blockers/r1=%s p50=%sms cache_hit=%s%% gap_rate=%s" % (

@@ -96,7 +96,7 @@ select {
 .card .row { flex-wrap: nowrap; }
 .card .banner { margin: 0; border: 0; padding: 0; }
 .card .banner p { max-height: 76px; overflow: hidden; }
-.stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
 .stats strong { display: block; font-size: 17px; line-height: 1.25; font-variant-numeric: tabular-nums; }
 .stats span { display: block; font-size: 11px; line-height: 1.25; }
 </style>
@@ -351,11 +351,6 @@ function lasting(sec) {
   if (sec === null || sec === undefined) return "unknown time";
   if (sec < 60) return `${sec}s`;
   return sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
-}
-
-function gateRate({ gate_runs: all, gate_passed: passed }) {
-  if (all === undefined) return "unknown";
-  return all ? rate(passed, all) : "none";
 }
 
 // What is shown
@@ -681,11 +676,8 @@ function lanes() {
 
 function numbers() {
   const { dash, evidence } = state, { spend, delivery } = dash, atLeast = spend.is_lower_bound ? "at least " : "";
-  const { gate_runs: all, gate_passed: passed, gate_ms_p50: p50, gate_ms_p95: p95 } = evidence;
-  const time = (ms) => lasting(Math.round(ms / 1000)), green = delivery.first_push_green_rate;
+  const green = delivery.first_push_green_rate;
   const rows = [
-    ["Gate pass rate", all ? `${gateRate(evidence)} (${passed} of ${all} runs)` : gateRate(evidence)],
-    ["Gate duration, p50 and p95", p50 === null || p50 === undefined ? "unknown" : `${time(p50)}, ${time(p95)}`],
     ["Waivers", evidence.waivers === undefined ? "unknown" : evidence.waivers],
     ["Most blocking trees in a lane", Math.max(0, ...dash.lanes.map((lane) => lane.blocking_trees))],
     ["Confirmed spend", atLeast + usd(spend.total_usd - spend.estimated_partial_usd)],
@@ -711,7 +703,7 @@ function health() {
 }
 
 function card() {
-  const { dash, error, evidence } = state;
+  const { dash, error } = state;
   if (error) return [banner(error)];
   if (!dash) return [el("p", "empty", "Reading the repository…")];
   const waiting = dash.decisions.length, active = runsNow().filter((run) => run.state !== "crashed").length, open = openFindings(dash).length;
@@ -723,7 +715,6 @@ function card() {
     el("div", "stats", [
       stat(waiting, waiting === 1 ? "decision" : "decisions", waiting ? "warning" : ""), stat(active, active === 1 ? "active run" : "active runs"),
       stat(dash.lanes.length, dash.lanes.length === 1 ? "lane" : "lanes"), stat(open, open === 1 ? "open blocker" : "open blockers", open ? "danger" : ""),
-      stat(gateRate(evidence), evidence.gate_runs === 0 ? "gates run" : "gates passed"),
     ]),
   ];
 }
