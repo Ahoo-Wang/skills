@@ -117,5 +117,12 @@
     "change": "owner",
     "why": "Update step 5 of multi-lane-swarm/SKILL.md to reflect that auto-discovered gates are advisory (never hold verify/ship or require waivers) and .cofleet.json is proposed only on recurring CI escapes or explicit user request. Rule replaced on purpose: treating auto-discovered gates as mandatory blocking holds.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/89"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "9f714ab07d5c",
+    "change": "owner",
+    "why": "Add pre-converge discipline to multi-lane-swarm/SKILL.md: any lane whose scope rests on an audit claim not yet settled by cofleet.py architect --mode converge gets no edits, no implement runs, and no gate slots, while claim checks and independent lanes continue (194/200 lines). No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/97"
   }
 ]

@@ -59,6 +59,9 @@ Assign **one worker per PR end-to-end** (branch, worktree, design/implement, gat
   rounds, never `v4`). Then freeze contracts and dispatch `next_actions` reviews (`routine`: 1 non-author; `high`: 2 families).
 - **Split first (`>= 2` lanes or cross-module work):** run `cofleet.py architect --mode upfront` once to emit a frozen table of
   lanes (write-sets, hotspots, contracts, stacking). Re-split only when hotspots collide.
+- **Converge before you build on an audit:** a lane whose scope rests on an audit claim that no `cofleet.py architect --mode converge`
+  run has settled gets no edits, no `implement` and no `gate` slot, while claim checks and independent lanes go on
+  ([rules](../architect-implement/SKILL.md#converge-several-reports---mode-converge)).
 
 **Standard lane brief (required — fresh `/swarm` workers load no plugins or MCP servers):**
 

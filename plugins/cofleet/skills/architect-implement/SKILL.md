@@ -3,8 +3,8 @@ name: architect-implement
 description: >-
   Design cross-module or high-risk changes read-only before editing, then implement within a verified path contract.
   Use for settling the boundaries of a change with Opus before any design, upfront architecture design, comparing
-  design options, contract-scoped implementation, and root-cause redesign after review findings stall
-  (redesign_required, rework_cap, or continuation_cap). Not for blind code review (use cross-review), pushing or
+  design options, converging several audit reports into one source-verified plan, contract-scoped implementation, and
+  root-cause redesign after review findings stall (redesign_required, rework_cap, or continuation_cap). Not for blind code review (use cross-review), pushing or
   opening pull requests (use ship-pr), multi-PR /swarm orchestration (use multi-lane-swarm), or auditing repository
   rule files (use project-spec).
 ---
@@ -71,7 +71,7 @@ risk asks for: one family that wrote no part of it on `routine`, two on `high`. 
 
 ### At most three rounds for one design
 
-A design goes through `v1`, `v2` and `v3`. Never open a `v4`.
+A design goes through `v1`, `v2` and `v3`. Never open a `v4`. A `--mode converge` run is `v1`.
 
 - **From the second round on** a review asks only whether the last fixes closed what was open, and whether they brought in a new
   contradiction in the architecture. What could have been said in the first round is not brought up one by one.
@@ -114,6 +114,8 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode upfront --pro
      `--no-session-persistence`) inside a `.git`-free snapshot after a pre-disclosure secret scan.
    - Pass `--attach FILE` for extra context files. Records an immutable `architect` receipt (`a-…`) and a design link
      in state storage. Never mutates the worktree and never approves a change.
+   - Every mode but `align` warns on stderr about each attached file that was not read whole, and lists it in
+     `unread_attachments` of `--json`. That decides nothing, but the answer may miss what the file says.
 3. **Settle the design.** Check the recommendation against the code and the task. When the options differ only in how the same
    thing is built, take it, and tell the user in two sentences what was chosen and what would flip it. When they differ in what
    the user gets, [ask the user](#when-to-ask-the-user), and edit no production code before they have answered.
@@ -207,6 +209,26 @@ A rework design that succeeded lifts `rework_cap` by two states by itself, so no
 twice for one piece of work (4, then 6, then 8), and a second design helps only after another state was held. After that the user
 decides: whether to go on, to cut the change down, or to drop it.
 
+## Converge several reports (`--mode converge`)
+
+When audits or research reports say what to change, settle them in one run before any of it becomes a contract:
+
+1. Write `converge-question.md` by [converge.md](./prompts/converge.md). **Never put the path of a report into it:** the snapshot
+   holds only what is attached.
+2. **Attach every report raw and whole,** each with its own `--attach` and a neutral name (`report-a.md`), for Opus sees the
+   names. Pretty-print one-line JSON first. Never merge, shorten, filter, rank or vote on claims.
+
+```bash
+python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode converge --prompt converge-question.md --attach report-a.md --attach report-b.md --json
+```
+
+3. **`unread_attachments` has to be `[]`.** What a named file claims is not settled: run again before a lane rests on it.
+4. **Opus may reject a `critical` or `high` claim of another family,** under three safeguards: show the user every such
+   rejection with its counterproof from the source; the family that raised it may reopen it once, with new evidence from the
+   code; and you never overrule either side. A finding of a `review` is no such claim: it is never outvoted, only
+   [disputed](../cross-review/SKILL.md#when-a-finding-is-wrong).
+5. Implement settled lanes with `--design <a-id>`. A lane marked as open gets `architect --mode upfront` first.
+
 ## When to ask the user
 
 The reviewers, the designs and you settle between you what is right or wrong in the code. Ask the user only when
@@ -235,7 +257,7 @@ What needs `waive` is asked by Antigravity itself when the command begins. That 
 |---|---|---|
 | `20` | `scope_violation`, `architect_missing`, `pre_disclosure_secret`, `rework_cap`, `corrupt_receipt` | Clean violating paths; run upfront `architect` (or user `waive --hold architect_missing`); remove secret; switch to `--mode rework`; or inspect/remove corrupt `work-runs/` record |
 | `21` | `continuation_cap`, `run_cap` | Stop continuing; run `architect --mode rework` or split the task |
-| `64` | `usage`, `empty_change`, `unsupported_operation` | Fix invalid path rules (replace `*`/`?` with `dir/`), write a `red_test` that fails, commit before `--mode rework`, or fix ops JSON |
+| `64` | `usage`, `empty_change`, `unsupported_operation` | Fix invalid path rules (replace `*`/`?` with `dir/`), write a `red_test` that fails, commit before `--mode rework`, attach the reports before `--mode converge`, or fix ops JSON |
 | `69` | `state_locked`, `rate_limited`, `api_error` | Wait for the active writer in this worktree, or retry after backoff |
 | `70` | `isolation_violation`, `cleanup_unconfirmed`, `model_mismatch`, `model_unconfirmed`, `budget_exhausted`, `no_result` | Check settings/budget or stray child processes (`--recover-crashed` after verifying); never blindly repeat `isolation_violation` |
 | `78` | `config_invalid`, `consent_revoked` | Fix what the message names (a settings file, or an absolute `CLAUDE_CONFIG_DIR`/`HOME`). After `consent_revoked` stop: the user once forbade this repository, and only they can take that back |

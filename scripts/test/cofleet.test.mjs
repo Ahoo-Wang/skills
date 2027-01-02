@@ -23,7 +23,7 @@ const MODULES = {
   "gitio.py": [2, 477], "leak.py": [2, 330], "config.py": [2, 180], "receipts.py": [2, 599], "backends/__init__.py": [2, 135],
   "view.py": [3, 530], "policy.py": [3, 1283], "repos.py": [3, 135], "backends/claude.py": [3, 579], "backends/codex_app_server.py": [3, 700],
   "forge.py": [3, 640], "ship_scan.py": [3, 380], "work_ops.py": [3, 581], "runs.py": [3, 190],
-  "align.py": [4, 270], "gate.py": [4, 395], "waive.py": [4, 222], "review.py": [4, 722], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 979],
+  "align.py": [4, 270], "gate.py": [4, 395], "waive.py": [4, 222], "review.py": [4, 722], "doctor.py": [4, 230], "outcome.py": [4, 278], "work.py": [4, 995],
   "ship.py": [5, 570], "retro.py": [5, 809], "status.py": [5, 360],
   "dashboard.py": [6, 430],
   "ship_cli.py": [7, 200],
@@ -276,6 +276,23 @@ describe("cofleet: its files", () => {
     const lanes = read("skills/multi-lane-swarm/SKILL.md");
     assert.ok(linesOf(lanes) <= 200, `${linesOf(lanes)} lines`);
     for (const legacy of ["slice-init", "circuit-breaker", "install-hooks", "collab/"]) assert.ok(!lanes.includes(legacy), legacy);
+  });
+
+  test("a plan that comes out of reports has the table of lanes that an upfront design has", () => {
+    const [converge, upfront] = ["converge", "upfront"].map((mode) =>
+      read(`skills/architect-implement/prompts/${mode}.md`).split("\n").filter((line) => line.startsWith("| Lane |")));
+    assert.equal(upfront.length, 1, "one table, which a coordinator dispatches from");
+    assert.deepEqual(converge, upfront);
+  });
+
+  test("the guide for reports has a verdict for every claim, and names no family of models", () => {
+    const guide = read("skills/architect-implement/prompts/converge.md");
+    for (const verdict of ["ACCEPT", "REJECT", "DEFER"]) assert.ok(guide.includes(`\n   - \`${verdict}\`: `), verdict);
+    assert.doesNotMatch(guide, /claude|opus|codex|gemini|gpt/i, "who wrote a report is no argument for it or against it");
+  });
+
+  test("the skill for many lanes wants audits settled before a lane builds on them", () => {
+    assert.ok(read("skills/multi-lane-swarm/SKILL.md").includes("architect --mode converge"));
   });
 
   test("every command, hold and flag that the skills name is one of the CLI", () => {

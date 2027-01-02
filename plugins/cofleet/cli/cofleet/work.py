@@ -32,6 +32,7 @@ class ArchitectOrder:
     max_usd: float | None = None
     timeout: int | None = None
     mode: str | None = None
+    unread_attachments: list = field(default_factory=list)  # what was attached and not read whole. Its receipt has no place for it
 
 
 @dataclass
@@ -477,7 +478,9 @@ def _record_architect_design(store: receipts.Store, order: ArchitectOrder, place
 
 
 def _collect_architect_inputs(order: ArchitectOrder) -> dict:
-    inputs = {"prompt.md": work_ops.read_text_input(order.prompt_path)}
+    if order.mode == "converge" and not order.attach:
+        raise SwarmError("usage", "architect --mode converge needs each report with --attach; a path that the prompt names is not in the snapshot")
+    inputs ={"prompt.md": work_ops.read_text_input(order.prompt_path)}
     if order.mode:
         guide = os.path.join(base.PLUGIN_DIR, "skills", "architect-implement", "prompts", order.mode + ".md")
         inputs["guide/%s.md" % order.mode] = work_ops.read_text_input(guide)
@@ -486,7 +489,19 @@ def _collect_architect_inputs(order: ArchitectOrder) -> dict:
     return inputs
 
 
-def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ArchitectOrder) -> tuple:
+def _unread_attachments(log_path: str, index: backends.ViewIndex, inputs: dict) -> list:
+    """The attached files of which Read did not give back every line, counted as for a reviewer. That is told, and decides nothing."""
+    seen = claude_backend._Stream(index)
+    with open(log_path, "rb") as lines:
+        for line in lines:
+            seen.add(line)
+    unread = [name for name in sorted(inputs) if name.startswith("attach-") and not seen.has_all("inputs/" + name, view._count(inputs[name]))]
+    if unread:
+        say("cofleet: warning: architect did not read these attached files whole, so its answer may miss what they say: " + ", ".join(unread))
+    return unread
+
+
+def run_architect(repo: gitio.Repo,store: receipts.Store, settings: dict, order: ArchitectOrder) -> tuple:
     """Run strictly read-only Claude architect on a .git-free snapshot and write an immutable `architect` receipt."""
     if order.backend != "claude":
         raise SwarmError("usage", "architect supports only --backend claude")
@@ -527,6 +542,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         if problems:
             raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (msg, code) for code, msg in problems), receipt=receipt_path)
         _record_architect_design(store, order, place, subject is not None, run_id, out_path)
+        order.unread_attachments = _unread_attachments(log.path, index, inputs)
         return receipt_path, body, output_text
     finally:
         lease.release()
