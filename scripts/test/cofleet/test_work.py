@@ -1793,7 +1793,7 @@ class WorkTests(sup.RepoCase):
 
 
 class SpilledTests(sup.TempCase):
-    """What Claude Code laid aside for a session that works: its own files may be opened with Read, and nothing else."""
+    """What Claude Code laid aside for a session that works: its own files may be opened with Read or Grep, and nothing else."""
 
     ephemeral = False  # as for implement; architect runs without persistence
 
@@ -1852,7 +1852,8 @@ class SpilledTests(sup.TempCase):
                 self.assertEscapes(place, said=text)
             for later in ("sess-2", " sess-1 ", "sess-1\n", None):
                 self.assertEscapes(place, said=said, later=later)
-            for name, key, where in (("Grep", "path", place), ("Glob", "path", folder), ("Glob", "pattern", folder + "/**")):
+            self.assertEqual(self.isolation(place, name="Grep", key="path", said=said), [], is_there)
+            for name, key, where in (("Grep", "path", folder), ("Glob", "path", place), ("Glob", "path", folder), ("Glob", "pattern", folder + "/**")):
                 self.assertEscapes(where, name=name, key=key, said=said)
             for name in ("Edit", "Write"):
                 self.assertEscapes(place, kind="write", name=name, said=said)
@@ -1902,9 +1903,11 @@ class SpilledTests(sup.TempCase):
                               os.path.join(self.root, "link", "-other-project")):
                     self.assertEscapes(place)
                 self.assertEscapes(foreign, said=SAID % foreign)
+                self.assertEqual(self.isolation(own, name="Grep", key="path"), [])
+                self.assertEscapes(foreign, name="Grep", key="path")
                 for file in (own, foreign):
                     below = os.path.dirname(file)
-                    for name, key, place in (("Grep", "path", file), ("Grep", "path", below), ("Glob", "path", below), ("Glob", "path", projects),
+                    for name, key, place in (("Grep", "path", below), ("Glob", "path", below), ("Glob", "path", projects),
                                              ("Glob", "pattern", os.path.relpath(below, self.root) + "/*"), ("Grep", "glob", "cfg/projects/**")):
                         self.assertEscapes(place, name=name, key=key)
             self.assertEqual(self.isolation(laid, said=SAID % laid), [], "as architect has it")
@@ -1984,7 +1987,15 @@ class SpilledTests(sup.TempCase):
         self.assertEqual(self.isolation(self.place), [])
 
     def test_no_other_tool_may_reach_it(self):
-        for name, key, place in (("Grep", "path", self.place), ("Grep", "path", self.own), ("Glob", "path", self.own), ("Glob", "pattern", self.own + "/*")):
+        self.assertEqual(self.isolation(self.place, name="Grep", key="path"), [], "Grep on own spilled file is allowed")
+        laid = self.put(os.path.join(self.project, "sess-laid", "tool-results", "toolu_big.txt"), "x\n")
+        self.ephemeral = True
+        self.assertEqual(self.isolation(laid, name="Grep", key="path",
+                                        said="<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nx" % laid),
+                         [], "architect may Grep its own announced ephemeral spill")
+        self.assertEscapes(laid, name="Grep", key="path")
+        self.ephemeral = False
+        for name, key, place in (("Grep", "path", self.own), ("Glob", "path", self.place), ("Glob", "path", self.own), ("Glob", "pattern", self.own + "/*")):
             self.assertEscapes(place, name=name, key=key)
         for name in ("Edit", "Write"):
             self.assertEscapes(self.place, kind="write", name=name)
