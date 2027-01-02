@@ -1,9 +1,10 @@
 # Ahoo Agent Skills
 
-Finds out why the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) are not followed, and mends them: the skill project-spec
+Local skills kept here: project-spec (mends repository rules such as AGENTS.md and CLAUDE.md) and engineering-standards (invariant-first fixes, module boundaries, and open-source benchmarking).
 
 ## Skills
 
+- [`engineering-standards`](./skills/engineering-standards/SKILL.md) — Guides design and bug-fix sessions outside CoFleet with three checks: repair the broken invariant in its owning module rather than patching only the reported case, state what change each module boundary confines, and…
 - [`project-spec`](./skills/project-spec/SKILL.md) — Make a repository's rules work for the people and agents who follow them - AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a constitution or top-level spec.
 
 ## Suggested Prompts

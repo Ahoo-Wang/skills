@@ -1,7 +1,7 @@
 {
   "name": "ahoo-agent-skills",
-  "description": "Finds out why the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) are not followed, and mends them: the skill project-spec",
-  "version": "1.0.0+89ff94b70ed5",
+  "description": "Local skills kept here: project-spec (mends repository rules such as AGENTS.md and CLAUDE.md) and engineering-standards (invariant-first fixes, module boundaries, and open-source benchmarking).",
+  "version": "1.0.0+0be476197717",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"
@@ -18,8 +18,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Ahoo Agent Skills",
-    "shortDescription": "Make the rules of a repository work: project-spec",
-    "longDescription": "Finds out why the rules of a repository (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, a top-level spec) are not followed, and mends them: the skill project-spec",
+    "shortDescription": "Repository rules and engineering standards: project-spec, engineering-standards",
+    "longDescription": "Local skills kept here: project-spec (mends repository rules such as AGENTS.md and CLAUDE.md) and engineering-standards (invariant-first fixes, module boundaries, and open-source benchmarking).",
     "developerName": "Ahoo Wang",
     "category": "Development",
     "capabilities": [

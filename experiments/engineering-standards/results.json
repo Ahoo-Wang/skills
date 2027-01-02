@@ -1,0 +1,9 @@
+[
+  {
+    "date": "2027-01-01",
+    "skill": "cd49a82209c2",
+    "change": "first",
+    "why": "First release of engineering-standards in ahoo-agent-skills (distributed to Claude Code, Codex, and Antigravity) so non-CoFleet sessions follow three checks: repair the broken or new invariant in its owning module rather than patching only the reported case (with a class-of-input failing test), state which likely change each module boundary confines to one module, and benchmark mature open-source repositories on GitHub with generic search terms and untrusted-data handling when facing two or more viable approaches with meaningful trade-offs.",
+    "shown": "https://github.com/Ahoo-Wang/skills"
+  }
+]
