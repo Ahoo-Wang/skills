@@ -4,9 +4,9 @@ import os
 import unittest
 from unittest import mock
 
-from _support import CONFIG, TempCase, environment
+from _support import CONFIG, RepoCase, TempCase, environment
 
-from cofleet import config, schema
+from cofleet import config, gitio, schema
 
 # What files from before v2 say of how a backend signs in, who is there, and where code may go.
 OLD = {
@@ -251,6 +251,47 @@ class Files(TempCase):
             self.assertIsNotNone(proc.find_binary(kept, {"PATH": out}), kept)
         self.assertIsNone(proc.find_binary("claude", {"PATH": out}))
         self.assertIsNone(proc.find_binary("codex", {"PATH": out}))
+
+
+class TargetRepoConfig(RepoCase):
+    """Only the target branch's .cofleet.json counts; malformed files or symlinks fail closed."""
+
+    base_files = dict(RepoCase.base_files, **{".cofleet.json": json.dumps({
+        "schema_version": 1, "gates": {"unit": {"argv": ["true"]}},
+        "high_risk_paths": ["db/**"], "require_architect_for": {"min_modules": 3},
+    })})
+
+    def on_target(self, files):
+        self.git("checkout", "-q", "--detach", "refs/remotes/origin/main")
+        self.commit("target", files)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("checkout", "-q", "feat/x")
+
+    def load(self):
+        return config.load_repo_config(gitio.base_file(self.repo, "refs/remotes/origin/main", config.REPO_CONFIG))
+
+    def test_only_the_target_file_counts(self):
+        before = self.load()
+        self.assertEqual(before.high_risk_paths, ["db/**"])
+        self.assertEqual(before.require_architect_for, {"min_modules": 3})
+        self.commit("weaken", {".cofleet.json": '{"schema_version":1,"high_risk_paths":[]}'})
+        self.assertEqual(self.load(), before)
+        self.commit("drop", {".cofleet.json": None})
+        self.assertEqual(self.load(), before)
+
+    def test_wrong_target_file_is_never_taken_for_none(self):
+        for text in ("", "{", "{}", json.dumps({"schema_version": 1, "gates": {"unit": {}}}), json.dumps({"schema_version": 1, "gates_policy": "none"})):
+            self.on_target({".cofleet.json": text})
+            self.assertIn(".cofleet.json", str(self.assertRaisesCode("repo_config_invalid", self.load)), text)
+
+    def test_symlink_in_target_is_refused(self):
+        self.git("checkout", "-q", "--detach", "refs/remotes/origin/main")
+        os.unlink(os.path.join(self.repo, ".cofleet.json"))
+        os.symlink("README.md", os.path.join(self.repo, ".cofleet.json"))
+        self.commit("link")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("checkout", "-q", "feat/x")
+        self.assertRaisesCode("repo_config_invalid", self.load)
 
 
 if __name__ == "__main__":
