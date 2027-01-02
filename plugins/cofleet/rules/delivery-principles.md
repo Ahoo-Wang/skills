@@ -2,11 +2,12 @@
 trigger: model_decision
 description: Load before starting cross-module or high-risk changes, committing, pushing, reviewing code, or writing a pull request, issue or comment.
 ---
-- Never put names, paths, domains, rules or data of a private repository into anything public.
-- No AI or tool attribution anywhere: commits, branches, pull requests, issues, comments.
+- Never put private repository names, paths, domains, rules or data into anything public.
+- No AI or tool attribution anywhere: commits, branches, PRs, issues, comments.
 - Use English for agent-to-agent artifacts; use the user's language in chat.
 - Never use `git stash` in a shared worktree. Commit on your own branch.
+- Repair the broken invariant in the module that owns it, never just the reported case.
 - Cross-module, contract, concurrency or security changes start with `architect-implement`.
-- Review with `cross-review`. Before a push `cofleet.py verify` must exit 0. Take the next step from its `next_actions`, not from memory.
-- A blocking finding that is wrong or out of scope gets one dispute on the same tree, no patch. The third fix for one cause removes the mechanism.
-- `waive` is a decision of the user. Never work around its confirmation, and after a no leave it.
+- Review with `cross-review`; `cofleet.py verify` must exit 0 before push. Follow `next_actions`, not memory.
+- Wrong or out-of-scope blocker: one same-tree dispute, no patch. Third fix for one cause removes the mechanism.
+- `waive` is the user's decision; never bypass its confirmation, and stop after a no.

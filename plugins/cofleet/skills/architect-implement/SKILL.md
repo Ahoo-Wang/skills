@@ -52,6 +52,10 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode align --resum
   `isolation_violation`.
 - **It has no `git`.** When Opus needs history as evidence, run the read-only command yourself (`git log`, `git blame`) and pass
   what it printed with `--attach`.
+- **External benchmarks.** When there are >= 2 viable approaches with meaningful trade-offs, search mature open-source projects
+  on GitHub with generic terms (never private names, domains, or code—the secret scan does not cover search queries) and pass
+  neutral findings with `--attach` (a link at a commit, what the project does, and where its constraints differ). If nothing is
+  found or search is unavailable, say so and go on.
 - **Translate, and do nothing else.** Never send Opus Chinese or any other text that is not English. Put what the user said into
   English with every negation and every hard constraint, and as short as it was: add, soften and draft nothing. Put the answer
   back into the language of the user in the same way, with its sharp judgments, what it takes back, its citations and its one or two
@@ -96,7 +100,10 @@ receipt is linked via `--design` (or the user explicitly runs `waive --hold arch
 ## Upfront design to implementation
 
 1. **Write a neutral `design-question.md`.** Follow [upfront.md](./prompts/upfront.md). State the goal, constraints,
-   and decision tension neutrally; do not steer toward a preferred answer or leak private data.
+   and decision tension neutrally; do not steer toward a preferred answer or leak private data. When there are >= 2 viable
+   approaches with meaningful trade-offs, search mature open-source projects on GitHub with generic terms (never private
+   names, domains, or code) and attach neutral findings (commit link, what the project does, and where its constraints
+   differ); if nothing is found or search is unavailable, say so and go on.
 2. **Run read-only `architect --mode upfront`:**
 
 ```bash
@@ -131,9 +138,10 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode upfront --pro
      already. When Claude is done it is run once more, and the output says whether it `passes` now. That is a report and no
      gate, and exit 0 does not depend on it. With `--continue-run`, or when `--recover-crashed` takes over from a run, the
      change may be half made already, so it runs only afterwards.
-5. **Red-Before-Fix and consumer sweep.** Write the failing test that proves the bug or new contract first, see it fail for the
-   right reason, and name it as `red_test`. Then take half a minute to grep callers and consumers across the repository, so
-   that `contract.json` covers every required boundary before editing.
+5. **Red-Before-Fix and consumer sweep.** Have `task.md` name the broken or new invariant, write the failing test for the
+   class of input (not only the reported case) so it proves the bug or new contract first, see it fail for the right reason,
+   and name it as `red_test`. Then take half a minute to grep callers and consumers across the repository, so that
+   `contract.json` covers every required boundary before editing.
 6. **Run contract-scoped `implement`:**
 
 ```bash
