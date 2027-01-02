@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 from cofleet import backends, base, config, gitio, policy, proc, receipts, risk, runs, view, work_ops
 from cofleet.backends import claude as claude_backend
-from cofleet.base import SwarmError, parse_json, private_dir, say, sha256
+from cofleet.base import SwarmError, canonical, parse_json, private_dir, say, sha256
 
 ARCHITECT_TOOLS = ("Read", "Grep", "Glob")
 IMPLEMENT_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write")
@@ -555,7 +555,13 @@ def _continuation_lineage(impls: list, start_id: str) -> list:
     return [by_id[i] for i in seen_ids]
 
 
-def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, contract_digest: str) -> tuple:
+def _terms_sha256(contract: work_ops.Contract) -> str:
+    """By what a run may go on with the session of another: the same contract below the same confinement. So it goes on with none of an
+    older CLI, and that one with none of ours."""
+    return sha256(canonical([contract.digest, *claude_backend.CONFINED]))
+
+
+def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, terms_digest: str) -> tuple:
     """Return (prior_session_id, continuation_index) for bounded --continue-run across the full lineage."""
     if not run_id:
         return None, 0
@@ -564,8 +570,8 @@ def _resolve_continuation(ledger: receipts.Ledger, run_id: str | None, contract_
     if prior is None:
         raise SwarmError("usage", "no implement receipt %s in this repository" % run_id)
     pbody = prior["body"]
-    if pbody["contract_sha256"] != contract_digest:
-        raise SwarmError("usage", "cannot continue %s: contract changed since that run" % run_id)
+    if pbody["contract_sha256"] != terms_digest:
+        raise SwarmError("usage", "cannot continue %s: its contract, or what confines a run, has changed since; begin anew without --continue-run" % run_id)
     if not pbody["session_id"]:
         raise SwarmError("usage", "cannot continue %s: prior run recorded no session_id" % run_id)
     lineage = _continuation_lineage(impls, run_id)
@@ -650,17 +656,13 @@ def _uncleaned_violations(repo: gitio.Repo, ledger: receipts.Ledger, contract: w
     return sorted(dirty)
 
 
-def _require_stopped(store: receipts.Store, orphan: dict) -> str:
+def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contract: work_ops.Contract) -> dict:
+    """The worktree as it was before a run that did not end cleanly. What it did, by git and by its events, has to pass as that of any other."""
     rid, pgid, record = orphan["run_id"], orphan.get("pgid"), work_ops.work_run_path(store, orphan["run_id"])
     if claude_backend._is_count(pgid) and proc.group_alive(pgid):  # it still writes, so nothing that is looked at now would hold
         raise SwarmError("state_locked", "previous implement run %s child process group %d is still running; wait for it or end it, or delete %s when "
                          "that is another program by now" % (rid, pgid, record))
-    return ", and what %s started may still be running, so end that first" % rid if orphan.get("cleanup", "confirmed") != "confirmed" else ""
-
-
-def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contract: work_ops.Contract) -> dict:
-    """The worktree as it was before a run that did not end cleanly. What it did, by git and by its events, has to pass as that of any other."""
-    rid, record, loose = orphan["run_id"], work_ops.work_run_path(store, orphan["run_id"]), _require_stopped(store, orphan)
+    loose = ", and what %s started may still be running, so end that first" % rid if orphan.get("cleanup", "confirmed") != "confirmed" else ""
     before = {path: tuple(mark) for path, mark in orphan["pre_state"].items()}
     log, tools = store.log_path(rid), frozenset(IMPLEMENT_TOOLS)
     seen = _read_work_stream(log, repo.root, tools) if os.path.isfile(log) else _WorkStream(repo.root, tools)
@@ -673,16 +675,7 @@ def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contrac
     return before
 
 
-def _refuse_unconfined_resume(store: receipts.Store, runs: list, resume_session: str | None) -> None:
-    unconfined = [r for r in runs if resume_session and r.get("restricted") is not True and r.get("session_id") == resume_session]
-    if unconfined:  # of any worktree: check live groups first, then refuse continuing what ran without confinement
-        notes = [note for r in unconfined for note in (_require_stopped(store, r),) if note]
-        raise SwarmError("isolation_violation", "cannot continue session %s: implement run %s used it without --restricted and did not end cleanly%s; "
-                         "begin anew without --continue-run" % (resume_session, unconfined[-1]["run_id"], notes[-1] if notes else ""))
-
-
-def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state: dict, contract: work_ops.Contract, recover_crashed: bool,
-                             resume_session: str | None = None) -> tuple:
+def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state: dict, contract: work_ops.Contract, recover_crashed: bool) -> tuple:
     """(what to compare with afterwards, the records of the runs that did not end cleanly). With --recover-crashed that is the state before
     the first of them, so that its edits count too. The records stay for now: until the new run has one, they alone hold that state. One
     that nobody can read may be of any worktree, so it stops them all, and only who looks into it can tell whether that run has ended."""
@@ -693,7 +686,6 @@ def _check_crashed_work_runs(repo: gitio.Repo, store: receipts.Store, pre_state:
                          "read, or delete a single record that is broken, but never the whole folder" % "; ".join(corrupt))
     orphans = sorted((run for run in runs if run["worktree_id"] == _worktree_id(repo.root)), key=lambda run: run.get("started_ns", 0))
     states = [_state_before(repo, store, orphan, contract) for orphan in orphans]
-    _refuse_unconfined_resume(store, runs, resume_session)
     loose = [run["run_id"] for run in orphans if run.get("cleanup", "confirmed") != "confirmed"]  # a run that crashed says nothing of it
     if orphans and (pre_state or loose) and not recover_crashed:
         raise SwarmError("worktree_dirty", "previous implement run %s did not end cleanly (session_id=%s)%s; inspect/clean the worktree or rerun with "
@@ -821,7 +813,7 @@ def _prepare_implement(repo: gitio.Repo, store: receipts.Store, settings: dict, 
         scan_map["design.md"] = design_raw
     work_ops.scan_inputs(scan_map)
     backend, ledger = _probed(store)
-    resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, contract.digest)
+    resume_session, cont_index = _resolve_continuation(ledger, order.continue_run, _terms_sha256(contract))
     pre_state = work_ops.capture_worktree_state(repo)
     prior_dirty = _uncleaned_violations(repo, ledger, contract, pre_state)
     if prior_dirty:
@@ -947,7 +939,7 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
     limits, contract, prompt_raw, design_raw, arch_rec, backend, resume_session, cont_index, pre_state = _prepare_implement(
         repo, store, settings, order,
     )
-    pre_state, orphans = _check_crashed_work_runs(repo, store, pre_state, contract, order.recover_crashed, resume_session)
+    pre_state, orphans = _check_crashed_work_runs(repo, store, pre_state, contract, order.recover_crashed)
     if pre_state and not order.continue_run:
         say("cofleet: note: worktree has %d pre-existing uncommitted path(s); tracking delta" % len(pre_state))
     pre_state = _prove_red(repo, contract, order, pre_state, bool(order.continue_run or (orphans and order.recover_crashed)))
@@ -972,7 +964,7 @@ def _execute_implement_locked(repo: gitio.Repo, store: receipts.Store, settings:
         "observed_model": obs_model, "observed_effort": obs_effort, "timeout_sec": limits[0], "outcome": _outcome_of(problems),
         "reasons": list(dict.fromkeys(code for code, _ in problems)),
         "session_id": seen.session_id, "continued_from": order.continue_run, "continuation_index": cont_index,
-        "contract_sha256": contract.digest, "worktree_id": wt_id,
+        "contract_sha256": _terms_sha256(contract), "worktree_id": wt_id,
         "scope_violated": bool(violating), "violating_paths": violating, "violating_fingerprints": _violating_fps(repo.root, left_behind),
         "changed_paths": changed_paths, "applied_operations": applied_ops, "cost_usd": cost_usd, "usage": usage,
         "duration_ms": done.duration_ms, "cleanup": done.cleanup, "log_path": log.path,

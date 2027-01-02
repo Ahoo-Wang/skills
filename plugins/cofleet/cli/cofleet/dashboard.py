@@ -240,7 +240,7 @@ def _decisions(payload: dict, crashed: list, facts: dict | None = None) -> list:
     for one in payload["main_broken"]:
         add("main_broken", "%s is marked as broken: %s" % (one["target_ref"], one["reason"]))
     for run in crashed:
-        add("crashed_run", "implement run %s did not end cleanly; inspect its worktree, then go on with --recover-crashed" % run["run_id"],
+        add("crashed_run", "implement run %s did not end cleanly; inspect its worktree, then run implement there again, which says how to go on" % run["run_id"],
             "wt:" + run["worktree_id"], run_id=run["run_id"])
     for run in (run for run in payload["live"]["runs"] if run["state"] == "stalled"):
         add("stalled_run", "%s run %s has said nothing for %d minutes, and should have been cut off by now" % (

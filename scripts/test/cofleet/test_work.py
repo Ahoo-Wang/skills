@@ -2534,18 +2534,12 @@ class NativeConfinementTests(sup.RepoCase):
         self.assertEqual(work._isolation_problems(silent, True), [("isolation_violation", "the session did not report its tools")])
         self.assertEqual(work._isolation_problems(silent, False), [], "it ended before it could say anything, and did nothing")
 
-    def test_legacy_unconfined_crashed_work_run_blocks_recovery_and_continuation(self):
+    def test_legacy_unconfined_crashed_work_run_blocks_recovery(self):
         from cofleet import receipts, work, work_ops
         self.trust()
         prompt = self.put("p-leg.md", "Work.\n")
         contract = self.put("c-leg.json", json.dumps({"allowed_paths": ["src/"]}))
         store = receipts.Store(sup.REPO_ID)
-
-        self.fake_work_claude(session_id="sess-legacy-up", writes={"src/app.py": "x = 1\n"}, sleep=5)
-        timed = self.swarm("implement", "--contract", contract, "--prompt", prompt, COFLEET_TEST_TIMEOUT="3")
-        self.assertEqual(timed.code, 124, str(timed))
-        prev_id = self.receipts().of("implement")[-1]["id"]
-        self.git("checkout", "--", "src/app.py")
 
         legacy_id = "i-legacy0000000001"
         rec_path = work_ops.save_work_run(store, legacy_id, {
@@ -2566,16 +2560,13 @@ class NativeConfinementTests(sup.RepoCase):
             ]}},
         )), 0o600)
 
-        wt2 = os.path.join(self.tmp, "wt-leg-2")
-        self.git("worktree", "add", "-q", "-b", "feat/leg2", wt2, "main")
         self.fake_work_claude(writes={"src/app.py": "x = 2\n"})
-        before_calls = len(self.calls())
 
-        for extra in ((), ("--recover-crashed",), ("--continue-run", prev_id), ("--continue-run", prev_id, "-C", wt2)):
+        for extra in ((), ("--recover-crashed",)):
             refused = self.swarm("implement", "--contract", contract, "--prompt", prompt, *extra)
             self.assertEqual((refused.code, refused.error), (70, "isolation_violation"), (extra, str(refused)))
             self.assertTrue(os.path.isfile(rec_path), extra)
-        self.assertEqual(len(self.calls()), before_calls, "no Claude session was launched")
+        self.assertEqual(self.calls(), [], "no Claude session was launched")
 
         os.unlink(rec_path)
         self.ok("implement", "--contract", contract, "--prompt", prompt)
@@ -2587,14 +2578,6 @@ class NativeConfinementTests(sup.RepoCase):
         contract = self.put("c-leg-live.json", json.dumps({"allowed_paths": ["src/"]}))
         store = receipts.Store(sup.REPO_ID)
 
-        self.fake_work_claude(session_id="sess-leg-live", writes={"src/app.py": "x = 1\n"}, sleep=5)
-        timed = self.swarm("implement", "--contract", contract, "--prompt", prompt, COFLEET_TEST_TIMEOUT="3")
-        self.assertEqual(timed.code, 124, str(timed))
-        prev_id = self.receipts().of("implement")[-1]["id"]
-        self.git("checkout", "--", "src/app.py")
-
-        wt2 = os.path.join(self.tmp, "wt-leg-live-2")
-        self.git("worktree", "add", "-q", "-b", "feat/leg-live2", wt2, "main")
         self.fake_work_claude(writes={"src/app.py": "x = 2\n"})
 
         live = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL, start_new_session=True)
@@ -2608,7 +2591,7 @@ class NativeConfinementTests(sup.RepoCase):
         }
         rec_path = work_ops.save_work_run(store, legacy_id, base_rec)
 
-        for extra in ((), ("--recover-crashed",), ("--continue-run", prev_id), ("--continue-run", prev_id, "-C", wt2)):
+        for extra in ((), ("--recover-crashed",)):
             locked = self.swarm("implement", "--contract", contract, "--prompt", prompt, *extra)
             self.assertEqual((locked.code, locked.error), (69, "state_locked"), (extra, str(locked)))
             self.assertIn("child process group %d is still running" % live.pid, locked.err)
@@ -2617,11 +2600,38 @@ class NativeConfinementTests(sup.RepoCase):
         live.kill()
         live.wait()
         work_ops.save_work_run(store, legacy_id, dict(base_rec, cleanup="unconfirmed"))
-        for extra in ((), ("--recover-crashed",), ("--continue-run", prev_id), ("--continue-run", prev_id, "-C", wt2)):
+        for extra in ((), ("--recover-crashed",)):
             refused = self.swarm("implement", "--contract", contract, "--prompt", prompt, *extra)
             self.assertEqual((refused.code, refused.error), (70, "isolation_violation"), (extra, str(refused)))
             self.assertIn("may still be running, so end that first", refused.err, (extra, refused.err))
             self.assertTrue(os.path.isfile(rec_path), extra)
+
+    def test_a_session_goes_on_only_below_the_confinement_it_began_with(self):
+        from cofleet import receipts, work, work_ops
+        self.trust()
+        contract, prompt = self.put("c-old.json", json.dumps({"allowed_paths": ["src/"]})), self.put("p-old.md", "Work.\n")
+        implement, store = ("implement", "--contract", contract, "--prompt", prompt), receipts.Store(sup.REPO_ID)
+        plain, old, lost = work_ops.load_contract(contract)[0].digest, "i-" + "a" * 16, "i-" + "b" * 16
+        self.fake_work_claude(session_id="sess-new")
+        self.ok(*implement)
+        [own] = self.receipts().of("implement")
+        store.append("implement", None, dict(own["body"], contract_sha256=plain, session_id="sess-old"), receipt_id=old)
+        record = work_ops.save_work_run(store, lost, {
+            "schema_version": 1, "run_id": lost, "worktree_id": work._worktree_id(self.repo), "worktree_path": os.path.realpath(self.repo),
+            "contract_sha256": plain, "contract": {"allowed_paths": ["src/"], "forbidden_paths": []},
+            "pre_state": {}, "session_id": "sess-old", "started_ns": 1})
+        refused = self.swarm(*implement)
+        self.assertEqual((refused.code, refused.error), (70, "isolation_violation"), str(refused))
+        self.assertIn(record, refused.err)
+        os.unlink(record)
+        other = os.path.join(self.tmp, "wt-old")
+        self.git("worktree", "add", "-q", "-b", "feat/old", other, "main")
+        for more in ((), ("-C", other)):
+            ran = self.swarm(*implement, "--continue-run", old, *more)
+            self.assertNotIn("sess-old", [word for call in self.calls() for word in call["argv"]])
+            self.assertEqual((ran.code, ran.error), (64, "usage"), str(ran))
+        self.assertNotEqual(own["body"]["contract_sha256"], plain, "an older CLI goes on with none of ours")
+        self.ok(*implement, "--continue-run", own["id"])
 
 
 if __name__ == "__main__":

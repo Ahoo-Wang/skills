@@ -78,9 +78,9 @@
   },
   {
     "date": "2027-01-02",
-    "skill": "5b6a622a420f",
+    "skill": "5ed3ea4b1fa7",
     "change": "owner",
-    "why": "Document in architect-implement/SKILL.md that implement now launches Claude Code with native --restricted confinement alongside --permission-mode acceptEdits (design a-a874ccdf25a9b745): Claude Code's Edit and Write tools refuse paths under .git/ and .claude/ while contract-authorized cofleet-ops run separately in Python (never under .git/, and under .claude/ only if opened by the contract, so hosts exclude .claude/ from contracts when host-only), and interrupted pre-upgrade work-runs/ records without restricted: true fail closed with isolation_violation after checking live process groups and unconfirmed cleanup rather than auto-recovering or continuing. No rule was removed.",
+    "why": "Document in architect-implement/SKILL.md that implement now launches Claude Code with native --restricted confinement alongside --permission-mode acceptEdits (designs a-a874ccdf25a9b745 and a-e6753aa69ca8f890): Claude Code's Edit and Write tools refuse paths under .git/ and .claude/ while contract-authorized cofleet-ops run separately in Python (never under .git/, and under .claude/ only if opened by the contract, so hosts exclude .claude/ from contracts when host-only), interrupted pre-upgrade work-runs/ records without restricted: true fail closed with exit 70 isolation_violation after checking live process groups and unconfirmed cleanup, and --continue-run binds contract_sha256 to CONFINED as well as the contract so older unconfined sessions are refused with exit 64 usage in every worktree even after deleting old work-runs/ records. No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/100"
   }
 ]
