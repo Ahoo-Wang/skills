@@ -454,7 +454,7 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("the page is one file that loads nothing, and no text in it becomes markup", () => {
     const page = read("cli/ui/dashboard.html");
-    assert.ok(linesOf(page) <= 746, `${linesOf(page)} lines`);
+    assert.ok(linesOf(page) <= 749, `${linesOf(page)} lines`);
     for (const banned of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "http://", "https://"]) {
       assert.ok(!page.includes(banned), banned);
     }
@@ -537,10 +537,24 @@ describe("cofleet: its dashboard in Antigravity", () => {
 
   test("what a server from before an update counts of gates is shown nowhere", async () => {
     const former = { gate_runs: 4, gate_passed: 3, gate_ms_p50: 1600, gate_ms_p95: 65000 };
+    const kept = { code: "timeout_rate", severity: "warning", message: "timeout rate 10%" };
+    const retired = [
+      { code: "gate_fail_rate", severity: "warning", message: "gate_fail_rate 80% (4/5)" },
+      { code: "gate_spawn_failed", severity: "warning" },
+      { code: "gate_mutated_tree", severity: "critical", message: "gate_mutated_tree=1" },
+      { code: "recurring_gate_escape", severity: "warning" },
+      { code: "waiver_rate_gates_missing", severity: "warning" },
+    ];
+    const withKept = { ...busy, health: { anomalies: [kept] } };
+    const withLegacy = { ...busy, health: { anomalies: [...retired, kept] } };
     for (const view of ["pane", "card"]) {
-      const [now, then] = await Promise.all([{}, former].map((facts) => openWith(answer(busy, facts, { view, cwd: "/w/a", base: null }))));
+      const [now, then] = await Promise.all([
+        openWith(answer(withKept, {}, { view, cwd: "/w/a", base: null })),
+        openWith(answer(withLegacy, former, { view, cwd: "/w/a", base: null })),
+      ]);
       assert.equal(then.text(), now.text(), view);
-      assert.doesNotMatch(then.text(), /gates? (?:pass|duration|run)|75%/i, view);
+      assert.doesNotMatch(then.text(), /gates? (?:pass|duration|run|fail|spawn|mutated|escape|missing)|75%|80%/i, view);
+      if (view === "pane") assert.match(then.text(), /timeout rate 10%/);
     }
   });
 

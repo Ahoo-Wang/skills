@@ -539,7 +539,7 @@ def _recommendations(anomalies: list) -> list:
         "backend_failed": "Run `cofleet.py doctor --live` for login and quota, and inspect the logs of the failed runs before retrying.",
         "invalid_run": "Settle the named reasons before running again: an invalid run approves nothing, however little it cost.",
         "timeout_waste_pct": "Investigate timed-out runs in logs and avoid undersized tasks/timeouts that burn tokens without a result.",
-        "first_push_green_rate": "Run the checks that CI failed (the note of each outcome receipt names them) locally before the next push.",
+        "first_push_green_rate": "Inspect follow-up commits and outcome receipts before pushing; rerun any failed checks named in an outcome receipt note locally first.",
         "churn_rounds": "Invoke cofleet.py architect before further rework and route high-risk fixes through cofleet.py implement.",
         "unsynced_shipped_prs": "Run `cofleet.py retro --sync` (or `cofleet.py outcome sync`) so merged PR telemetry stays current.",
         "waiver_rate_coverage_gap": "Reduce oversized/binary changed files or refine prompts to eliminate recurring material coverage gaps.",

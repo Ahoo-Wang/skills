@@ -689,8 +689,11 @@ function numbers() {
   return el("dl", "numbers", rows.flatMap(([name, value]) => [el("dt", "", name), el("dd", "", value)]));
 }
 
+const RETIRED_ALERTS = new Set(["gate_fail_rate", "gate_spawn_failed", "gate_mutated_tree", "recurring_gate_escape", "waiver_rate_gates_missing"]);
+
 function health() {
-  const { dash } = state, open = openFindings(dash), gaps = gapsOf(dash), warnings = dash.health.anomalies;
+  const { dash } = state, open = openFindings(dash), gaps = gapsOf(dash);
+  const warnings = dash.health.anomalies.filter((one) => !RETIRED_ALERTS.has(one.code));
   const part = (title, items) => items.length > 0 && el("div", "part", [el("h3", "", title), list("lines", items)]);
   return section("Evidence and health", null, [
     numbers(),

@@ -1182,6 +1182,14 @@ class GateTelemetryRemovedTests(sup.RepoCase):
         self.assertEqual(codes & {"gate_fail_rate", "gate_spawn_failed", "gate_mutated_tree", "recurring_gate_escape", "timeout_rate"}, set())
         self.assertFalse(any("gate" in tip.lower() or ".cofleet.json" in tip for tip in report["recommendations"]))
 
+    def test_first_push_green_tip_fits_updates_without_failed_check_notes(self):
+        for pr in range(1, 6):
+            _shipped_and_outcome(self.store, sup.subject(pr), pr, merged=True, green=(pr <= 3), real_fail=0,
+                                 updates=(1 if pr > 3 else 0), created_ns=self.now - (6 - pr) * 1000, note=None)
+        report = retro.evaluate(self.repo, {"host_aliases": {}}, retro.RetroOptions(strict=True), now_ns=self.now)
+        self.assertIn("first_push_green_rate", {a["code"] for a in report["anomalies"]})
+        self.assertTrue(any("follow-up commits" in tip and "any failed checks" in tip for tip in report["recommendations"]), report["recommendations"])
+
     def test_two_versions_are_compared_by_the_same_runs(self):
         _review_pair(self.store, sup.subject(1), created_ns=self.now - 2000)
         _gate_receipt(self.store, sup.subject(1), "timeout", created_ns=self.now - 1000)
