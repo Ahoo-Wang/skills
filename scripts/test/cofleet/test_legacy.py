@@ -84,6 +84,7 @@ class GateRemovalTests(RepoCase):
         db_body = db.result()
         self.assertNotIn("main_broken", db_body)
         self.assertFalse(any(d.get("kind") == "main_broken" for d in db_body["decisions"]))
+        self.fake_claude()  # without one the doctor ends with backend_missing, whatever the target says
         doc = self.swarm("doctor", "--json")
         self.assertEqual(doc.code, 0, doc)
         self.assertNotIn("gates", doc.result()["target"])

@@ -1,20 +1,16 @@
 import sys; sys.dont_write_bytecode = True
 import unittest
 
-from _support import REASON, History, TempCase, finding, gap, merged_tree, oid, subject, uid_of
+from _support import REASON, History, TempCase, finding, gap, oid, subject, uid_of
 
 from cofleet import config, policy, ship
 from cofleet.policy import Situation, evaluate, prelaunch, relates
 from cofleet.receipts import with_earlier_states
 
-UNIT = {"argv": ["npm", "test"], "required_for": "all"}
-SLOW = {"argv": ["npm", "run", "e2e"], "required_for": "high"}
 HIGH = ("high", ["ci: .github/workflows/ci.yml"])
 
 
 def situation(history, about, **more):
-    more.setdefault("gates", {})
-    more.setdefault("config_oid", oid(77))
     return Situation(about, history.receipts, history.states, **more)
 
 
@@ -189,9 +185,6 @@ class Votes(unittest.TestCase):
         history = History()
         for review in reviews:
             history.review(subject(1), **review)
-        more.setdefault("gates", {"unit": UNIT} if floor is HIGH else {})
-        if more["gates"]:
-            history.gate(subject(1))
         self.assertEqual(holds(history, about or subject(1), floor=floor, **more), expected)
 
     def test_routine(self):
@@ -226,11 +219,10 @@ class Votes(unittest.TestCase):
         authors = ("claude", "gemini")
         history.review(subject(1), authors=authors)
         history.review(subject(1), source="host", authors=authors)
-        history.gate(subject(1))
-        found = evaluate(situation(history, subject(1), floor=HIGH, gates={"unit": UNIT}))
+        found = evaluate(situation(history, subject(1), floor=HIGH))
         self.assertEqual(found.holds, [])
         self.assertTrue(any(note.startswith("independence: session_only") for note in found.notes))
-        self.assertEqual(holds(history, subject(1), floor=HIGH, gates={"unit": UNIT}, codex_enabled=True), ["second_family_missing"],
+        self.assertEqual(holds(history, subject(1), floor=HIGH, codex_enabled=True), ["second_family_missing"],
                          "there is one that did not")
 
     CODEX = {"family": "openai", "read_evidence": "shell_heuristic", "model": "gpt-6.3-astra"}
@@ -259,10 +251,9 @@ class Votes(unittest.TestCase):
         history = History()
         history.review(subject(1), authors=("gemini",))
         history.review(subject(1), **self.HOST)
-        history.gate(subject(1))
 
         def found(**more):
-            verdict = evaluate(situation(history, subject(1), floor=HIGH, gates={"unit": UNIT}, **more))
+            verdict = evaluate(situation(history, subject(1), floor=HIGH, **more))
             return [hold.code for hold in verdict.holds], sum(note.startswith("independence: session_only (gemini") for note in verdict.notes)
 
         self.assertEqual(found(), ([], 1), "Codex is not here")
@@ -438,9 +429,8 @@ class Votes(unittest.TestCase):
         for tree in (1, 2):
             history.review(subject(tree), **self.CODEX)
             history.review(subject(tree), **self.HOST)
-            history.gate(subject(tree))
         history.review(subject(1), outcome="invalid", reasons=("refused_by_model",))
-        known = {"floor": HIGH, "gates": {"unit": UNIT}, "codex_enabled": True}
+        known = {"floor": HIGH, "codex_enabled": True}
         found = evaluate(situation(history, subject(1), **known))
         self.assertEqual((found.holds, sum(note.startswith("claude_refused_degraded: ") for note in found.notes)), ([], 1))
         self.assertEqual(holds(history, subject(2), **known), ["review_missing"])
@@ -478,10 +468,9 @@ class Votes(unittest.TestCase):
         for later in ((), ("schema.bin",)):
             history = History()
             history.review(subject(1), not_checkable=("logo.png",))
-            history.gate(subject(1))
             history.waive(subject(1), "coverage_gap")
             history.review(subject(1), source="host", not_checkable=later)
-            found = evaluate(situation(history, subject(1), floor=HIGH, gates={"unit": UNIT})).holds
+            found = evaluate(situation(history, subject(1), floor=HIGH)).holds
             self.assertEqual([hold.code for hold in found], ["coverage_gap"] if later else [], "a later vote without a gap takes nothing back")
             for hold in found:
                 self.assertIn("schema.bin (binary)", hold.text)
@@ -492,8 +481,7 @@ class Votes(unittest.TestCase):
         history = History()
         history.review(subject(1), not_checkable=("logo.png",))
         history.review(subject(1), source="host", not_checkable=("schema.bin",))
-        history.gate(subject(1))
-        now = situation(history, subject(1), floor=HIGH, gates={"unit": UNIT})
+        now = situation(history, subject(1), floor=HIGH)
         self.assertEqual(policy.waivable(now)["coverage_gap"], ("logo.png (binary)", "schema.bin (binary)"))
         for named, left in ((["logo.png (binary)"], ["schema.bin (binary)"]), (["something else"], ["schema.bin (binary)"]), (["schema.bin (binary)"], [])):
             history.waive(subject(1), "coverage_gap", gaps=named)
@@ -510,11 +498,10 @@ class Votes(unittest.TestCase):
             history = History()
             made = [history.review(subject(1), source=source, not_checkable=("schema.bin",))["id"] for source in ("cli", "host")]
             self.assertEqual(made, [cli, host])
-            history.gate(subject(1))
-            routine, high = (situation(history, subject(1), gates={"unit": UNIT}, **more) for more in ({}, {"floor": HIGH}))
+            routine, high = (situation(history, subject(1), **more) for more in ({}, {"floor": HIGH}))
             self.assertEqual([list(policy.gaps_by_vote(policy.Lineage(now), risk)) for now, risk in ((routine, "routine"), (high, "high"))], [[host], [cli, host]])
             history.waive(subject(1), "coverage_gap", gaps=named)
-            self.assertEqual(holds(history, subject(1), gates={"unit": UNIT}), ["coverage_gap"] if host in left else [], named)
+            self.assertEqual(holds(history, subject(1)), ["coverage_gap"] if host in left else [], named)
             self.assertEqual(list(policy.gaps_by_vote(policy.Lineage(high), "high")), left, named)
             self.assertEqual([hold.code for hold in evaluate(high).holds], ["coverage_gap"] if left else [], named)
 
@@ -524,10 +511,9 @@ class Votes(unittest.TestCase):
         ours = history.review(subject(1), family="claude")
         theirs = history.review(subject(1), outcome="changes_requested", findings=[finding("F1", "high")], **SecondDelta.CODEX)
         uid = theirs["body"]["finding_index"][0]["uid"]
-        history.gate(subject(1))
-        self.assertEqual(holds(history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["open_blocking", "second_family_missing"])
+        self.assertEqual(holds(history, subject(1), floor=HIGH), ["open_blocking", "second_family_missing"])
         history.waive(subject(1), "open_blocking", uids=[uid])
-        now = situation(history, subject(1), floor=HIGH, gates={"unit": UNIT})
+        now = situation(history, subject(1), floor=HIGH)
         self.assertEqual(evaluate(now).holds, [])
         self.assertEqual(policy.Lineage(now).votes("high"), (ours, theirs))
 
@@ -545,7 +531,7 @@ class Votes(unittest.TestCase):
 class Delta(unittest.TestCase):
     """A delta run in the place of the first vote on high risk: a blind run has read the change before, and the host has looked blindly."""
 
-    KNOWN = {"floor": HIGH, "gates": {"unit": UNIT}}
+    KNOWN = {"floor": HIGH}
 
     def reworked(self, anchor=None, delta=None, host=None):
         """What a blind run has found in tree 1 is settled in tree 2, by a delta run beside the host. (history, blind review, delta review)"""
@@ -554,7 +540,6 @@ class Delta(unittest.TestCase):
         settled = {entry["uid"]: "fixed" for entry in first["body"]["finding_index"]}
         run = history.review(subject(2), **dict({"mode": "delta", "dispositions": settled}, **(delta or {})))
         history.review(subject(2), **dict({"source": "host"}, **(host or {})))
-        history.gate(subject(2))
         return history, first, run
 
     def held(self, history, about=None, **more):
@@ -573,7 +558,7 @@ class Delta(unittest.TestCase):
         self.assertIn("first_vote: delta run %s, after the blind review %s" % (run["body"]["run_id"], first["id"]), found.notes)
         self.assertFalse([note for note in found.notes if note.startswith("second_vote: ")], "the host has looked blindly")
         line = policy.Lineage(situation(history, subject(2), **self.KNOWN))
-        self.assertEqual((line.votes("high"), line.settling_votes("claude")), ((run, history.receipts[-2]), [run]))
+        self.assertEqual((line.votes("high"), line.settling_votes("claude")), ((run, history.receipts[-1]), [run]))
         self.assertNotIn(run, line.approvals() + line.first_votes("high"), "it approves nothing by itself")
         self.assertNotIn(run, line.second_votes("gemini"))
         self.assertTrue(line.is_settled("high"))
@@ -608,7 +593,6 @@ class Delta(unittest.TestCase):
                 for tree, outcome in ((3, "redesign_required"), (1, "changes_requested"))]
         history.review(subject(2), mode="delta", dispositions={review["body"]["finding_index"][0]["uid"]: "fixed" for review in made})
         history.review(subject(2), source="host")
-        history.gate(subject(2))
         for vote, expected in (({"mode": "guided"}, ["review_missing"]), (SecondDelta.CODEX, ["review_missing"]), ({}, [])):
             history.review(subject(2), **vote)
             self.assertEqual(self.held(history), expected, vote)
@@ -638,7 +622,7 @@ class Delta(unittest.TestCase):
         history, _, _ = self.reworked()
         self.assertIn("review_missing", self.held(history, about=subject(2, base=200)))
         self.assertIsNone(policy.Lineage(situation(history, subject(2, base=200))).blind_anchor("claude"))
-        self.assertEqual(self.held(history, about=subject(2, tip=150)), ["gates_missing"], "a target that has moved alone is for the gates")
+        self.assertEqual(self.held(history, about=subject(2, tip=150)), [], "a target that has moved alone is for CI, and what was read is the same")
 
     def test_a_second_family_has_to_be_there(self):
         history, _, _ = self.without_host()
@@ -715,7 +699,6 @@ class Delta(unittest.TestCase):
         found = [history.review(subject(tree), outcome="changes_requested", findings=[finding()]) for tree in (1, 2, 3, 4)]
         settled = {review["body"]["finding_index"][0]["uid"]: "fixed" for review in found}
         history.review(subject(9), mode="delta", dispositions=settled)
-        history.gate(subject(9))
         self.assertIn("rework_cap", self.held(history, about=subject(9)))
         history.review(subject(9), source="host")
         self.assertEqual(self.held(history, about=subject(9)), [], "also after so many rounds")
@@ -746,7 +729,6 @@ class SecondDelta(unittest.TestCase):
         anchors = [review for number, review in enumerate(made) if not besides or number != at]
         again = {"mode": "delta", "dispositions": {entry["uid"]: "fixed" for review in made for entry in review["body"]["finding_index"]}}
         votes = history.review(subject(2), **dict(again, **(ours or {}))), self.codex(history, subject(2), **dict(again, **(theirs or {})))
-        history.gate(subject(2))
         return history, anchors, votes
 
     def held(self, history, about=None):
@@ -779,7 +761,6 @@ class SecondDelta(unittest.TestCase):
         settled = {review["body"]["finding_index"][0]["uid"]: "fixed" for review in found}
         history.review(subject(2), mode="delta", dispositions=settled)
         self.codex(history, subject(2), mode="delta", dispositions=settled)
-        history.gate(subject(2))
         self.assertEqual(self.held(history), [])
 
     def test_what_the_run_of_codex_has_to_be(self):
@@ -842,7 +823,6 @@ class SecondDelta(unittest.TestCase):
         settled = {entry["uid"]: "fixed" for review in made.values() for entry in review["body"]["finding_index"]}
         history.review(subject(2), mode="delta", dispositions=settled)
         self.codex(history, subject(2), mode="delta", dispositions=settled)
-        history.gate(subject(2))
         return history
 
     def test_another_approach_that_was_wanted_while_the_others_looked(self):
@@ -920,7 +900,6 @@ class SecondDelta(unittest.TestCase):
         found = [history.review(subject(tree), outcome="changes_requested", findings=[finding()]) for tree in (1, 2, 3, 4)]
         settled = {review["body"]["finding_index"][0]["uid"]: "fixed" for review in found}
         history.review(subject(9), mode="delta", dispositions=settled)
-        history.gate(subject(9))
         self.assertIn("rework_cap", self.held(history, subject(9)))
         self.codex(history, subject(9), mode="delta", dispositions=settled)
         self.assertEqual(self.held(history, subject(9)), [], "also after so many rounds")
@@ -1179,7 +1158,7 @@ class Advice(unittest.TestCase):
         history.review(subject(1), source="host", findings=[finding("G7", "medium", evidence="suspected")])
         self.assertEqual(self.notes(history, subject(1)), [self.SAID], "two reviewers of one mind")
         found = evaluate(situation(history, subject(1))).notes
-        self.assertEqual(found[-2:], [self.SAID, "no_gates_declared"])
+        self.assertEqual(found[-1], self.SAID)
         self.assertTrue(found[0].startswith("observed_model: "), found)
 
     def test_what_blocks_is_no_advice(self):
@@ -1447,666 +1426,32 @@ class Findings(unittest.TestCase):
         self.assertEqual(uid, uid_of(history.receipts[0], "F1"))
 
 
-class Gates(unittest.TestCase):
-    def check(self, expected, *runs, about=None, floor=("routine", []), gates=None, text=None):
+class Legacy(unittest.TestCase):
+    """What a CLI from before has written of its gates, and of a target that was broken. It still says when something was there and how high the
+    risk is, and holds and releases nothing."""
+
+    def test_it_holds_and_releases_nothing(self):
         history = History()
+        history.add("main_broken", None, {"action": "armed", "target_ref": "refs/remotes/origin/main", "reason": REASON})
+        for outcome in ("passed", "failed", "conflict"):
+            history.gate(subject(1), outcome)
+        self.assertEqual(holds(history, subject(1)), ["review_missing"])
         history.review(subject(1))
-        history.review(subject(1), source="host")
-        for run in runs:
-            history.gate(run.pop("about", subject(1)), **run)
-        gates = {"unit": UNIT, "slow": SLOW} if gates is None else gates
-        found = evaluate(situation(history, about or subject(1), floor=floor, gates=gates))
-        self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("gates_missing", tuple(expected))] if expected else [])
-        if text:
-            self.assertIn(text, (found.holds[0].text if found.holds else "\n".join(found.notes)))
-
-    def test_only_the_declared_gate_on_this_tree_counts(self):
-        self.check(["unit"], text="did not run")
-        self.check([], {})
-        self.check(["unit"], {"argv": ("true",)})
-        self.check(["unit"], {"authority": "ad_hoc"})
-        self.check(["unit"], {"config": oid(78)})
-        self.check(["unit"], {"about": amended(5)})
-
-    def test_the_last_run_decides(self):
-        self.check([], {"outcome": "failed"}, {}, text="gate unit passed after 1 runs that did not")
-        self.check(["unit"], {}, {"outcome": "failed"}, text="ended with failed")
-        self.check(["unit"], {"outcome": "mutated"})
-
-    def test_a_run_on_the_merge_beats_one_on_head(self):
-        self.check(["unit"], {"outcome": "failed", "scope": "merged"}, {}, text="merged tree ended with failed")
-        self.check([], {"outcome": "failed"}, {"scope": "merged"})
-        self.check([], {"outcome": "failed", "scope": "merged", "about": subject(1, tip=150)}, {}, about=subject(1, tip=160))
-
-    def test_a_merge_from_another_base_is_another_merge(self):
-        """The same tree onto the same target, but what the two have in common decides what comes out."""
-        now, other = subject(1, tip=150), subject(1, base=90, tip=150)
-        self.check([], {"scope": "merged", "about": now}, about=now)
-        self.check(["unit"], {"scope": "merged", "about": other}, about=now, text="did not run")
-        self.check([], {"scope": "merged", "outcome": "failed", "about": other}, {}, about=now)
-        self.check(["unit"], {"scope": "merged", "about": other}, {}, about=now, floor=HIGH, gates={"unit": UNIT}, text="run it with --merged")
-
-    def test_high_risk_needs_all_of_them_on_what_will_be_merged(self):
-        slow = {"name": "slow", "argv": ("npm", "run", "e2e")}
-        self.check(["slow"], {}, floor=HIGH)
-        self.check([], {}, dict(slow), floor=HIGH)
-        moved = subject(1, tip=150)
-        self.check(["unit", "slow"], {}, dict(slow), about=moved, floor=HIGH, text="run it with --merged")
-        self.check([], {"scope": "merged", "about": moved}, dict(slow, scope="merged", about=moved), about=moved, floor=HIGH)
-        self.check([], {}, about=moved)
-
-    def test_the_merge_may_have_a_command_of_its_own(self):
-        """Each command counts on the tree that it is declared for, and on no other."""
-        gates, moved = {"unit": dict(UNIT, merged_argv=["sh", "merged.sh"])}, subject(1, tip=150)
-        own, plain = {"argv": ("sh", "merged.sh"), "about": moved}, {"about": moved}
-        check = lambda expected, *runs, **more: self.check(expected, *map(dict, runs), about=moved, gates=gates, **more)  # noqa: E731
-        check([], dict(own, scope="merged"), floor=HIGH)
-        check(["unit"], dict(plain, scope="merged"), floor=HIGH, text="did not run")
-        check(["unit"], dict(plain, scope="merged"), dict(plain), floor=HIGH, text="run it with --merged")
-        check(["unit"], dict(own), text="did not run")
-        check([], dict(plain))
-        check([], dict(own, scope="merged"), dict(plain, outcome="failed"))
-        check(["unit"], dict(own, scope="merged", outcome="failed"), dict(plain), text="merged tree ended with failed")
-        check(["unit"], dict(own, scope="merged", authority="ad_hoc"), floor=HIGH)
-        check(["unit"], dict(own, scope="merged", argv=("sh", "merged.sh", "--quick")), floor=HIGH)
-        check(["unit"], dict(own, scope="merged", config=oid(78)), floor=HIGH)
-        self.check(["unit"], dict(own, scope="merged"), about=moved, floor=HIGH, gates={"unit": UNIT}, text="did not run")
-
-    def test_none_is_declared(self):
-        self.check([], gates={})
-        self.check([], gates={}, floor=HIGH, text="no_base_gates")
-
-    def test_a_waiver_names_them(self):
-        history = History()
-        history.review(subject(1))
-        history.review(subject(1), source="host")
-        history.waive(subject(1), "gates_missing", gates=["unit"])
-        found = evaluate(situation(history, subject(1), floor=HIGH, gates={"unit": UNIT, "slow": SLOW}))
-        self.assertEqual([hold.items for hold in found.holds], [("slow",)])
-        history.waive(subject(1), "gates_missing", gates=["*"], config=None)
-        self.assertEqual(holds(history, subject(1), floor=HIGH, config_oid=None), [])
-
-    def test_a_waiver_is_for_the_gates_as_the_target_declared_them_then(self):
-        history = History()
-        history.review(subject(1))
-        history.waive(subject(1), "gates_missing", gates=["unit"])
-        self.assertEqual(holds(history, subject(1), gates={"unit": UNIT}), [])
-        self.assertEqual(holds(history, subject(1), gates={"unit": dict(UNIT, argv=["true"])}, config_oid=oid(78)), ["gates_missing"])
-        history = History()
-        history.review(subject(1))
-        history.review(subject(1), source="host")
-        history.waive(subject(1), "gates_missing", gates=["*"], config=None)
-        self.assertEqual(holds(history, subject(1), floor=HIGH, config_oid=None), [])
-        self.assertEqual(holds(history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["gates_missing"], "there are gates now")
-        history.receipts[-1]["body"].pop("config_oid")  # one of the first version did not say it
-        self.assertEqual(holds(history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["gates_missing"])
-
-    def test_a_waiver_of_a_gate_when_the_target_moves(self):
-        """Its .cofleet.json is the same as before, and what the change will be merged with is not. The waiver stays when it is known
-        that the target went on from there, and has changed none of the files of this change."""
-        history = History()
-        history.review(subject(1))
-        history.waive(subject(1, tip=150), "gates_missing", gates=["unit"])
-        self.assertEqual(holds(history, subject(1, tip=150), gates={"unit": UNIT}), [])
-        for moves, stays in (
-            ({}, False), ({oid(150): None}, False), ({oid(140): frozenset()}, False), ({oid(150): frozenset(("src/a.py", "src/b.py"))}, False),
-            ({oid(150): frozenset()}, True), ({oid(150): frozenset(("src/b.py", "docs/a.md"))}, True),
-        ):
-            self.assertEqual(holds(history, subject(1, tip=160), gates={"unit": UNIT}, target_moves=moves), [] if stays else ["gates_missing"], moves)
-
-    def test_what_else_has_to_be_the_same_for_a_waiver_of_a_gate(self):
-        history, apart = History(), {oid(150): frozenset(("src/b.py",))}
-        history.waive(subject(1, tip=150), "gates_missing", gates=["unit"])
-        for name, about, more, expected in (
-            ("nothing else is new", subject(1, tip=160), {}, {"unit"}), ("the gates are declared anew", subject(1, tip=160), {"config_oid": oid(78)}, set()),
-            ("nobody declares any", subject(1, tip=160), {"config_oid": None}, set()), ("another merge base", subject(1, base=90, tip=160), {}, set()),
-            ("another tree", subject(2, tip=160), {}, set()), ("another target", subject(1, tip=160, target="refs/remotes/origin/dev"), {}, set()),
-            ("the change has that file too", subject(1, tip=160, files=("src/a.py", "src/b.py")), {}, set()),
-        ):
-            self.assertEqual(policy.waived_gates(policy.Lineage(situation(history, about, target_moves=apart, **more))), expected, name)
-
-    def test_a_waiver_for_a_target_without_gates_when_that_moves(self):
-        history = History()
-        history.review(subject(1))
-        history.review(subject(1), source="host")
-        for path in ("src/b.py", "src/a.py"):
-            moves = {oid(150): frozenset((path,))}
-            found = evaluate(situation(history, subject(1, tip=160), floor=HIGH, config_oid=None, target_moves=moves))
-            self.assertEqual(found.holds, [], path)
-            self.assertTrue(any(n.startswith("no_base_gates:") for n in found.notes), found.notes)
-
-    def test_the_names_of_those_that_are_missing(self):
-        """What `gate` runs when nobody names one."""
-        history, both = History(), {"unit": UNIT, "slow": SLOW}
-
-        def missing(about=None, **more):
-            return policy.missing_gates(situation(history, about or subject(1), **more))
-
-        self.assertEqual((missing(gates=both), missing(gates=both, floor=HIGH)), (("unit",), ("unit", "slow")))
-        history.gate(subject(1), outcome="failed")
-        self.assertEqual(missing(gates=both, floor=HIGH), ("unit", "slow"))
-        history.gate(subject(1))
-        self.assertEqual((missing(gates=both), missing(gates=both, floor=HIGH)), ((), ("slow",)))
-        self.assertEqual(missing(subject(1, tip=150), gates=both, floor=HIGH), ("unit", "slow"), "it did not run on the merge")
-        history.waive(subject(1), "gates_missing", gates=["slow"])
-        self.assertEqual(missing(gates=both, floor=HIGH), ())
-        self.assertEqual((missing(), missing(floor=HIGH)), ((), ()))
-
-
-def merge_diffs(files, moved, tip=150, there=None, since=None):
-    """What git tells of the merge of tree 1 with a target that has changed the files `moved` since the change began. `there` is where that merge
-    has the change, when something was renamed, and `since` has for an earlier tip what differs on the merge with that one."""
-    there = frozenset(files if there is None else there)
-    found = {oid(tip): there, oid(100): there | moved, subject(1)["head_tree"]: frozenset(moved)}
-    return dict(found, **{merged_tree(subject(1, tip=then)): paths for then, paths in (since or {}).items()})
-
-
-class ScopedGates(unittest.TestCase):
-    """Gates with `paths`. These say which changes a gate is for, and which merges a run of it speaks for."""
-
-    CORE = {"core": dict(UNIT, paths=["Src/Core/**", "*.lock"])}
-    E2E = {"e2e": dict(SLOW, paths=["web/**"])}
-    INSIDE, ELSEWHERE = frozenset(("src/core/z.py",)), frozenset(("docs/a.md", "src/z.py"))
-
-    def setUp(self):
-        self.history = History()
-        self.history.review(subject(1))
-        self.history.review(subject(1), source="host")
-
-    def now(self, *files, tip=None, gates=None, **more):
-        """The situation of a change to these files that has both approvals."""
-        return situation(self.history, subject(1, tip=tip, files=files or ("src/b.py",)), gates=self.CORE if gates is None else gates, **more)
-
-    def moved(self, paths, *files, tip=150, there=None, since=None, **more):
-        """The same after the target has changed these paths, with what git tells of the merge."""
-        return self.now(*files, tip=tip, merge_diffs=merge_diffs(files or ("src/b.py",), paths, tip, there, since), **more)
-
-    def check(self, held, idle, now):
-        """Which gates hold the change, and which the note names."""
+        now = situation(history, subject(1))
         found = evaluate(now)
-        self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("gates_missing", tuple(held))] if held else [])
-        self.assertEqual(policy.missing_gates(now), tuple(held), "and `gate` runs just these")
-        self.assertEqual([note for note in found.notes if note.startswith("gates_out_of_scope: ")], [
-            "gates_out_of_scope: no changed file is in the `paths` of %s, so nothing asks for it here" % ", ".join(idle)] if idle else [])
-        return found
-
-    def test_a_gate_is_for_its_paths_in_any_capitals(self):
-        self.check(["core"], [], self.now("src/ΧΡΗΣΤΗΣ.py", gates={"core": dict(UNIT, paths=["src/ΧΡΗΣ*.py"])}))
-
-    def test_a_gate_is_for_the_changes_that_touch_its_paths(self):
-        for files in (("src/core/a.py",), ("SRC/core/deep/A.py",), ("src/b.py", "src/core/a.py"), ("yarn.lock",)):
-            self.check(["core"], [], self.now(*files))
-        for files in (("src/b.py",), ("src/core.py",), ("lib/src/core/a.py",), ("web/yarn.lock",)):
-            self.check([], ["core"], self.now(*files))
-
-    def test_a_file_that_is_deleted_counts(self):
-        now = self.now("src/core/a.py")
-        now.subject["changed"][0].update(status="D", new_oid=None)
-        self.check(["core"], [], now)
-
-    def test_each_gate_by_itself(self):
-        gates = {**self.CORE, **self.E2E, "unit": UNIT}
-        self.check(["unit"], ["core"], self.now(gates=gates))  # on routine risk nobody would ask for e2e, whatever the change touches
-        self.check(["unit"], ["core", "e2e"], self.now(gates=gates, floor=HIGH))
-        self.check(["e2e", "unit"], ["core"], self.now("web/a.ts", gates=gates, floor=HIGH))
-        self.history.gate(subject(1))
-        self.check([], ["core", "e2e"], self.now(gates=gates, floor=HIGH))
-
-    def test_high_risk_wants_at_least_one_that_is_for_it(self):
-        gates = {**self.CORE, **self.E2E}
-        known = {"gates": gates, "floor": HIGH}
-        found = self.check([], ["core", "e2e"], self.now(**known))
-        notes = "\n".join(found.notes)
-        self.assertIn("no_base_gates: no changed file is in the `paths` of a declared gate (core, e2e)", notes)
-        self.assertNotIn("declares no gate", notes, "there are some")
-        self.assertEqual(policy.next_actions(self.now(**known)), [{"action": "ready_to_ship"}])
-
-    def test_a_target_that_moves_elsewhere_wants_no_more_gates(self):
-        self.check([], ["core"], self.moved(self.ELSEWHERE))
-        self.check(["unit"], ["core", "e2e"], self.moved(self.ELSEWHERE, gates={**self.CORE, **self.E2E, "unit": UNIT}, floor=HIGH))
-
-    def test_a_target_that_moves_into_the_paths_wants_the_gate_on_the_merge(self):
-        """Also when it has only renamed a file of this change into them: then the merge changes what the gate is for."""
-        gates = {**self.CORE, **self.E2E}
-        for paths in (self.INSIDE, self.INSIDE | self.ELSEWHERE, frozenset(("yarn.lock",))):
-            now = self.moved(paths, gates=gates)
-            self.check(["core"], [], now)
-            [step] = policy.next_actions(now)
-            self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core"], "gate --merged"), paths)
-            # An unrelated target commit in a gate's paths still requires that gate on the merge while noting no_base_gates.
-            untested = self.moved(paths, gates=gates, floor=HIGH)
-            found = self.check(["core"], ["e2e"], untested)
-            self.assertTrue(any(n.startswith("no_base_gates:") for n in found.notes), found.notes)
-        renamed = self.moved(frozenset(("src/b.py", "src/core/b.py")), there=("src/core/b.py",), gates=gates, floor=HIGH)
-        self.check(["core"], ["e2e"], renamed)
-        [step] = policy.next_actions(renamed)
-        self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core"], "gate --merged"))
-
-    def test_what_tests_the_change_itself_goes_by_where_it_is_on_the_merge(self):
-        """The target has worked at the file of the change too, and elsewhere in the `paths` of a gate. That gate sees nothing of the change."""
-        gates, paths = {**self.CORE, **self.E2E}, frozenset(("src/b.py", "web/a.ts"))
-        now = self.moved(paths, gates=gates, floor=HIGH)
-        found = self.check(["e2e"], ["core"], now)
-        self.assertTrue(any(n.startswith("no_base_gates:") for n in found.notes), found.notes)
-        self.check(["e2e"], ["core"], self.moved(paths, there=("web/b.ts",), gates=gates, floor=HIGH))
-
-    def test_a_gate_for_where_only_the_merge_has_the_change(self):
-        """The target has renamed a directory, and git takes a new file along to where neither HEAD nor the target itself has one. Only a run on a
-        merge that has it there too has seen it."""
-        both = frozenset(("lib/sub/b.py", "src/core/sub/b.py"))
-
-        def check(held, since):
-            for floor in (("routine", []), HIGH):
-                self.check(held, [], self.moved(both, "lib/sub/b.py", tip=160, there=("src/core/sub/b.py",), since={150: since}, floor=floor,
-                                                gates={"deep": dict(UNIT, paths=["src/core/sub/**"])}))
-
-        self.history.gate(subject(1), name="deep")
-        check(["deep"], self.ELSEWHERE)
-        self.history.gate(subject(1, tip=150), name="deep", scope="merged")
-        check(["deep"], both)
-        check([], self.ELSEWHERE)
-        self.history.gate(subject(1, tip=160), name="deep", scope="merged")
-        check([], both)
-
-    def test_every_gate_is_wanted_when_nobody_can_tell_what_the_merge_is(self):
-        """The two conflict, or the objects of one are not here. Each gate is named, for to run one shows which of these it is. When they have all
-        passed on that merge, those with `paths` still do not show that one of them tests the change."""
-        gates, own = {**self.CORE, **self.E2E}, frozenset(("src/b.py",))
-        self.history.gate(subject(1), name="core")
-        for known in ({}, {oid(150): own}, {oid(100): own}):
-            self.check(["core"], [], self.now(tip=150, gates=gates, merge_diffs=known))
-            now = self.now(tip=150, gates=gates, floor=HIGH, merge_diffs=known)
-            self.check(["core", "e2e"], [], now)
-            [step] = policy.next_actions(now)
-            self.assertEqual((step["action"], step["gates"], step["command"]), ("run_gate", ["core", "e2e"], "gate --merged"))
-        for name, argv in (("core", UNIT["argv"]), ("e2e", SLOW["argv"]), ("unit", UNIT["argv"])):
-            self.history.gate(subject(1, tip=150), name=name, argv=argv, scope="merged")
-        self.check([], [], self.now(tip=150, gates=gates))
-        found = self.check([], [], self.now(tip=150, gates=gates, floor=HIGH))
-        self.assertTrue(any(n.startswith("no_base_gates:") for n in found.notes), found.notes)
-        self.check([], [], self.now(tip=150, gates={**gates, "unit": UNIT}, floor=HIGH))
-
-    def test_a_conflict_is_what_comes_next(self):
-        gates = {**self.CORE, **self.E2E}
-        self.history.gate(subject(1, tip=150), name="core", scope="merged", outcome="conflict")
-        for floor in (("routine", []), HIGH):
-            [step] = policy.next_actions(self.now(tip=150, gates=gates, floor=floor))
-            self.assertEqual((step["action"], step["gates"]), ("resolve_conflict", ["core"]), floor)
-
-    def test_a_pass_outlives_a_target_that_moves_elsewhere(self):
-        """On HEAD, or on a merge with the target of then, whatever that had changed before."""
-        for floor in (("routine", []), HIGH):
-            for scope, tip, paths, since in (("head", 100, self.ELSEWHERE, {}), ("merged", 100, self.ELSEWHERE, {}),
-                                             ("merged", 150, self.INSIDE, {150: self.ELSEWHERE})):
-                self.setUp()
-                run = self.history.gate(subject(1, tip=tip), name="core", scope=scope)
-                now = self.moved(paths, "src/core/a.py", tip=160, since=since, floor=floor)
-                self.check([], [], now)
-                self.assertEqual(policy.gate_evidence(now, floor[0]), [run["id"]], "what holds no longer and what a delivery names are one")
-                self.assertEqual(policy.next_actions(now), [{"action": "ready_to_ship"}])
-
-    def test_which_run_ends_with_a_move_of_the_target(self):
-        moved, none = "the target has moved; run it with --merged", "it did not run on this tree"
-        for scope, tip, outcome, paths, since, text in (
-            ("head", 100, "passed", self.INSIDE, {}, moved), ("head", 100, "failed", self.ELSEWHERE, {}, moved),
-            ("merged", 100, "passed", self.INSIDE, {}, none), ("merged", 150, "passed", self.ELSEWHERE, {150: self.INSIDE}, none),
-            ("merged", 150, "passed", self.ELSEWHERE, {}, none),  # git does not come to that merge any more
-            ("merged", 150, "failed", self.ELSEWHERE, {150: frozenset()}, none), ("merged", 150, "conflict", self.ELSEWHERE, {}, none),
-        ):
-            self.setUp()
-            self.history.gate(subject(1, tip=tip), name="core", outcome=outcome, scope=scope)
-            for now in (self.moved(paths, "src/core/a.py", tip=160, since=since), self.now("src/core/a.py", tip=160)):  # in the second nobody can tell
-                self.assertEqual(self.check(["core"], [], now).holds[0].text, "core: " + text, (scope, tip, outcome))
-                self.assertEqual(policy.gate_evidence(now, "routine"), [])
-                [step] = policy.next_actions(now)
-                self.assertEqual((step["action"], step["command"]), ("run_gate", "gate --merged"))
-
-    def test_which_of_two_merges_was_tested_later_tells_nothing(self):
-        """A failure on one of them wants another run, also when a pass on the other came in after it. It ends with a pass on that same merge, and
-        until then next_actions runs the gate on the present one before it asks for a fix."""
-        for ran in (((100, "passed"), (150, "failed")), ((150, "failed"), (100, "passed")), ((150, "passed"), (150, "failed"), (140, "passed"))):
-            self.setUp()
-            for tip, outcome in ran:
-                self.history.gate(subject(1, tip=tip), name="core", scope="merged", outcome=outcome)
-            now = self.moved(self.ELSEWHERE, "src/core/a.py", tip=160, since={140: self.ELSEWHERE, 150: self.ELSEWHERE})
-            self.assertEqual(self.check(["core"], [], now).holds[0].text, "core: it did not run on this tree", ran)
-            self.assertEqual([(one["action"], one["command"]) for one in policy.next_actions(now)], [("run_gate", "gate --merged")])
-            self.history.gate(subject(1, tip=150), name="core", scope="merged")
-            self.check([], [], now)
-
-    def test_a_pass_on_head_says_nothing_any_more_once_the_gate_ran_on_a_merge(self):
-        """Whatever came of that, for as long as the target is not back where the change began."""
-        for outcome in ("failed", "conflict", "timeout"):
-            self.setUp()
-            self.history.gate(subject(1), name="core")
-            now = self.moved(self.ELSEWHERE, "src/core/a.py", tip=160, since={150: self.ELSEWHERE})
-            self.check([], [], now)
-            self.history.gate(subject(1, tip=150), name="core", scope="merged", outcome=outcome)
-            self.assertEqual(self.check(["core"], [], now).holds[0].text, "core: the target has moved; run it with --merged", outcome)
-            self.check([], [], self.now("src/core/a.py"))
-
-    def test_a_gate_without_paths_goes_by_the_rules_from_before(self):
-        self.history.gate(subject(1))
-        for floor, held in ((("routine", []), []), (HIGH, ["unit"])):
-            self.check(held, [], self.now(tip=160, gates={"unit": UNIT}, floor=floor))
-        self.history.gate(subject(1, tip=150), scope="merged")
-        self.check([], [], self.now(tip=150, gates={"unit": UNIT}, floor=HIGH))
-        self.check(["unit"], [], self.now(tip=160, gates={"unit": UNIT}, floor=HIGH))
-
-    def test_a_waiver_of_none_lets_no_named_gate_go(self):
-        """The user let it go that no gate was for the change. The waiver stands when the target moves elsewhere, and lets no gate go that is
-        for the change by then."""
-        self.history.waive(subject(1), "gates_missing", gates=["*"])
-        self.check([], ["core"], self.now(floor=HIGH))
-        self.check([], ["core"], self.moved(self.ELSEWHERE, floor=HIGH, target_moves={oid(100): self.ELSEWHERE}))
-        moved = self.moved(self.INSIDE, floor=HIGH, target_moves={oid(100): self.INSIDE})
-        self.assertEqual(policy.waived_gates(policy.Lineage(moved)), {"*"}, "it did not end with the move")
-        self.check(["core"], [], moved)
-        self.history.waive(moved.subject, "gates_missing", gates=["core"])
-        self.check([], [], moved)
-
-    def test_a_broken_target_wants_every_gate_on_the_merge_with_it_as_it_is(self):
-        """Waived or not. No run from before it moved counts, wherever it moved."""
-        self.history.gate(subject(1), name="core")
-        self.history.gate(subject(1), name="core", scope="merged")
-        self.check([], [], self.moved(self.ELSEWHERE, "src/core/a.py"))
-        self.history.add("main_broken", None, Repair.ARMED)
-        self.history.gate(subject(1), name="core", scope="merged")
-        for files in (("src/core/a.py",), ("src/b.py",)):
-            self.assertEqual(policy.gates_for_repair(self.moved(self.ELSEWHERE, *files)), ("core",), files)
-        self.history.waive(subject(1, tip=150), "main_broken")
-        for files in (("src/core/a.py",), ("src/b.py",)):
-            self.check(["core"], [], self.moved(self.ELSEWHERE, *files))
-        self.history.gate(subject(1, tip=150), name="core", scope="merged")
-        self.check([], [], self.moved(self.ELSEWHERE))
-
-    def test_no_paths_count_while_the_target_is_broken(self):
-        self.history.add("main_broken", None, Repair.ARMED)
-        self.assertEqual((policy.missing_gates(self.now()), policy.gates_for_repair(self.now())), (("core",), ("core",)))
-        self.history.add("main_broken", None, dict(Repair.ARMED, action="cleared"))
-        self.check([], ["core"], self.now())
-
-    def test_carried_pass_across_trees_for_edit_outside_paths(self):
-        s1, s2 = subject(1, files=("src/core/a.py",)), subject(2, files=("src/core/a.py", "docs/a.md"))
-        self.history.review(s2)
-        self.history.review(s2, source="host")
-        run = self.history.gate(s1, name="core")
-        diffs = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), s2["head_tree"]: frozenset(), s1["head_tree"]: self.ELSEWHERE}
-        now = situation(self.history, s2, gates=self.CORE, merge_diffs=diffs)
-        found = self.check([], [], now)
-        self.assertEqual(policy.gate_evidence(now, "routine"), [run["id"]])
-        self.assertIn("gate_carried: core passed on tree %s (%s), and nothing in its paths differs here"
-                      % (s1["head_tree"][:12], run["id"]), found.notes)
+        self.assertEqual((found.holds, [note for note in found.notes if "gate" in note or "broken" in note]), ([], []))
         self.assertEqual(policy.next_actions(now), [{"action": "ready_to_ship"}])
+        self.assertEqual([r["kind"] for r in policy.Lineage(now).all], ["gate"] * 3 + ["started", "review"], "they are a part of this work all the same")
+        self.assertEqual(ship._evidence_ids(now, "routine"), ([history.receipts[-1]["id"]], []))
 
-    def test_carried_pass_after_prior_failure_fixed_and_on_revert(self):
-        s0 = subject(0, files=("src/core/a.py",))
-        s1 = subject(1, files=("src/core/a.py",))
-        s2 = subject(2, files=("src/core/a.py", "docs/a.md"))
-        self.history.review(s2)
-        self.history.review(s2, source="host")
-        self.history.gate(s0, name="core", outcome="failed")
-        run = self.history.gate(s1, name="core", outcome="passed")
-        diffs = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), s2["head_tree"]: frozenset(),
-                 s0["head_tree"]: self.INSIDE, s1["head_tree"]: self.ELSEWHERE}
-        now = situation(self.history, s2, gates=self.CORE, merge_diffs=diffs)
-        self.check([], [], now)
-        self.assertEqual(policy.gate_evidence(now, "routine"), [run["id"]])
-        # T3 reverts paths back to T1's content (diffs[s1] is outside paths): still kept.
-        s3 = subject(3, files=("src/core/a.py", "docs/b.md"))
-        self.history.review(s3)
-        self.history.review(s3, source="host")
-        diffs3 = {oid(100): frozenset(("src/core/a.py", "docs/b.md")), s3["head_tree"]: frozenset(),
-                  s0["head_tree"]: self.INSIDE, s1["head_tree"]: self.ELSEWHERE}
-        self.check([], [], situation(self.history, s3, gates=self.CORE, merge_diffs=diffs3))
-
-    def test_carried_pass_fails_closed_guards(self):
-        s1 = subject(1, files=("src/core/a.py",))
-        s2 = subject(2, files=("src/core/a.py", "docs/a.md"))
-        base_diffs = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), s2["head_tree"]: frozenset(), s1["head_tree"]: self.ELSEWHERE}
-
-        # 1. T2 touched paths (diffs[s1] includes INSIDE): rerun.
-        self.setUp()
-        self.history.review(s2); self.history.review(s2, source="host")
-        self.history.gate(s1, name="core")
-        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs={**base_diffs, s1["head_tree"]: self.INSIDE}))
-
-        # 2. Failure/timeout/interrupted on T2 beats T1's pass.
-        for outcome in ("failed", "timeout", "interrupted"):
-            self.setUp()
-            self.history.review(s2); self.history.review(s2, source="host")
-            self.history.gate(s1, name="core")
-            self.history.gate(s2, name="core", outcome=outcome)
-            self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=base_diffs))
-
-        # 3. Equal tree failed, or failed tree cannot be compared: rerun.
-        for s0_diff in (self.ELSEWHERE, None):
-            self.setUp()
-            self.history.review(s2); self.history.review(s2, source="host")
-            s0 = subject(0, files=("src/core/a.py",))
-            self.history.gate(s0, name="core", outcome="failed")
-            self.history.gate(s1, name="core")
-            d = dict(base_diffs) if s0_diff is None else {**base_diffs, s0["head_tree"]: s0_diff}
-            self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=d))
-
-        # 4. Merge failed then HEAD passed on T1: rerun on T2.
-        self.setUp()
-        self.history.review(s2); self.history.review(s2, source="host")
-        self.history.gate(s1, name="core", scope="merged", outcome="failed")
-        self.history.gate(s1, name="core", scope="head", outcome="passed")
-        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs={**base_diffs, merged_tree(s1): self.ELSEWHERE}))
-
-        # 5. No paths, auto gate, other config_oid/argv, or main_broken (even waived): rerun.
-        self.setUp()
-        self.history.review(s2); self.history.review(s2, source="host")
-        self.history.gate(s1, name="unit")
-        self.check(["unit"], [], situation(self.history, s2, gates={"unit": UNIT}, merge_diffs=base_diffs))
-
-        self.setUp()
-        self.history.review(s2); self.history.review(s2, source="host")
-        auto_oid = "auto:" + "a" * 64
-        self.history.gate(s1, name="core", authority="ad_hoc", config=auto_oid)
-        auto_now = situation(self.history, s2, gates=self.CORE, config_oid=auto_oid, merge_diffs=base_diffs)
-        self.assertEqual(policy.advisory_gates(auto_now), ("core",))
-
-        self.setUp()
-        self.history.review(s2); self.history.review(s2, source="host")
-        self.history.gate(s1, name="core", config=oid(99))
-        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=base_diffs))
-
-        self.setUp()
-        self.history.review(s2); self.history.review(s2, source="host")
-        self.history.gate(s1, name="core")
-        self.history.add("main_broken", None, Repair.ARMED)
-        self.history.waive(s2, "main_broken")
-        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=base_diffs))
-
-        # 6. F1: failed merged run on current tree from an older merge_base blocks carrying an older commit's pass.
-        self.setUp()
-        s2_old_base = subject(2, base=90, tip=150, files=("src/core/a.py", "docs/a.md"))
-        s2_new_base = subject(2, base=100, tip=160, files=("src/core/a.py", "docs/a.md"))
-        self.history.review(s2_new_base); self.history.review(s2_new_base, source="host")
-        self.history.gate(s1, name="core")
-        self.history.gate(s2_old_base, name="core", scope="merged", outcome="failed")
-        d_new = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), oid(160): frozenset(("src/core/a.py", "docs/a.md")),
-                 s2_new_base["head_tree"]: frozenset(), s1["head_tree"]: self.ELSEWHERE}
-        self.check(["core"], [], situation(self.history, s2_new_base, gates=self.CORE, merge_diffs=d_new))
-
-        # 7. F2: a conflict (tested_tree=None) does not erase the preceding differing run's block on reverting back to s1.
-        self.setUp()
-        s_diff = subject(4, files=("src/core/a.py",))
-        s_conf = subject(5, tip=150, files=("src/core/a.py",))
-        self.history.review(s2); self.history.review(s2, source="host")
-        self.history.gate(s1, name="core", outcome="passed")
-        self.history.gate(s_diff, name="core", outcome="failed")
-        self.history.gate(s_conf, name="core", scope="merged", outcome="conflict")
-        d_conf = {**base_diffs, s_diff["head_tree"]: self.INSIDE}
-        self.check(["core"], [], situation(self.history, s2, gates=self.CORE, merge_diffs=d_conf))
-
-    def test_carried_pass_ignores_superseded_excluded_merge_failure_and_out_of_scope_evidence(self):
-        # F1: failed merged run on tree M against rewound target X, retried and passed on same tree M against target Y,
-        # then fixed on tree N and followed by docs-only H3 -> M was settled by retry so N carries forward.
-        s_h1_x = subject(1, tip=140, files=("src/core/a.py",))
-        s_h1_y = subject(1, tip=150, files=("src/core/a.py",))
-        s_h2 = subject(2, tip=160, files=("src/core/a.py",))
-        s_h3 = subject(3, tip=160, files=("src/core/a.py", "docs/a.md"))
-        self.history.review(s_h3); self.history.review(s_h3, source="host")
-        same_m = merged_tree(s_h1_y)
-        r_fail = self.history.gate(s_h1_x, name="core", scope="merged", outcome="failed")
-        r_fail["body"]["tested_tree"] = same_m
-        r_retry = self.history.gate(s_h1_y, name="core", scope="merged", outcome="passed")
-        r_retry["body"]["tested_tree"] = same_m
-        r_ok = self.history.gate(s_h2, name="core", scope="merged", outcome="passed")
-        diffs = {oid(100): frozenset(("src/core/a.py", "docs/a.md")), oid(160): frozenset(("src/core/a.py", "docs/a.md")),
-                 s_h3["head_tree"]: frozenset(), same_m: self.INSIDE, merged_tree(s_h2): self.ELSEWHERE}
-        now = situation(self.history, s_h3, gates=self.CORE, merge_diffs=diffs, excluded_runs=frozenset((r_fail["id"],)))
-        self.check([], [], now)
-        self.assertEqual(policy.gate_evidence(now, "routine"), [r_ok["id"]])
-
-        # F3: explicitly run out-of-scope gate on earlier commit is not returned in gate_evidence on a follow-up commit.
-        self.setUp()
-        s_doc1 = subject(10, files=("docs/a.md",))
-        s_doc2 = subject(11, files=("docs/a.md", "docs/b.md"))
-        self.history.review(s_doc2); self.history.review(s_doc2, source="host")
-        self.history.gate(s_doc1, name="core")
-        diffs_doc = {oid(100): frozenset(("docs/a.md", "docs/b.md")), s_doc2["head_tree"]: frozenset(), s_doc1["head_tree"]: self.ELSEWHERE}
-        now_doc = situation(self.history, s_doc2, gates=self.CORE, merge_diffs=diffs_doc)
-        found = self.check([], ["core"], now_doc)
-        self.assertFalse(any(n.startswith("gate_carried:") for n in found.notes), found.notes)
-        self.assertEqual(policy.gate_evidence(now_doc, "routine"), [])
-
-
-class DiscoveredGates(unittest.TestCase):
-    """Gates that the files of the target speak for, because it declares none itself, and what there is to say where there are none at all."""
-
-    OWN = "auto:" + "a" * 64
-
-    def found(self, *runs, about=None, **more):
-        """The verdict on a change of high risk that has both approvals, after these runs of a gate that was found."""
-        history = History()
-        history.review(subject(1))
-        history.review(subject(1), source="host")
-        for run in runs:
-            history.gate(**dict({"about": subject(1), "authority": "ad_hoc", "config": self.OWN}, **run))
-        known = {"floor": HIGH, "gates": {"unit": UNIT}, "config_oid": self.OWN}
-        return evaluate(situation(history, about or subject(1), **dict(known, **more)))
-
-    def check(self, expected, *runs, **more):
-        found = self.found(*runs, **more)
-        is_auto = (more.get("config_oid", self.OWN) or "").startswith("auto:")
-        if is_auto:
-            self.assertEqual(found.holds, [], runs)
-            advised = [n.split(": ", 2)[1] for n in found.notes if n.startswith("auto_gate_advisory: ")]
-            self.assertEqual(advised, list(expected), runs)
-        else:
-            self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("gates_missing", tuple(expected))] if expected else [], runs)
-
-    def test_a_run_of_it_counts_as_it_is_found_now(self):
-        self.check(["unit"])
-        self.check([], {})
-        self.check(["unit"], {"outcome": "failed"})
-        self.check(["unit"], {"argv": ("true",)})
-        self.check(["unit"], {"name": "x"})
-        self.check(["unit"], {"about": amended(5)})
-        for other in ("auto:" + "b" * 64, "user:" + "a" * 64, oid(77), None):
-            self.check(["unit"], {"config": other})
-        self.check(["unit"], {"authority": "base_config"})
-
-    def test_each_of_several_by_itself(self):
-        gates, slow = {"unit": UNIT, "slow": SLOW}, {"name": "slow", "argv": ("npm", "run", "e2e")}
-        self.check(["slow"], {}, gates=gates)
-        self.check(["slow"], {}, dict(slow, authority="base_config"), gates=gates)
-        self.check([], {}, slow, gates=gates)
-        # Advisory gate selection skips already-waived auto gates while keeping unwaived ones.
-        history = History()
-        history.waive(subject(1), "gates_missing", gates=["unit"], config=self.OWN)
-        sit = situation(history, subject(1), floor=HIGH, gates=gates, config_oid=self.OWN)
-        self.assertEqual(policy.advisory_gates(sit), ("slow",))
-
-    def test_an_ad_hoc_run_counts_for_no_gate_that_the_target_declares(self):
-        """Also with the very same settings and the very same command."""
-        for declared in (oid(77), None):
-            self.check(["unit"], {"config": declared}, config_oid=declared)
-            self.check([], {"config": declared, "authority": "base_config"}, config_oid=declared)
-
-    def test_what_a_run_stands_on(self):
-        for config_oid, expected in ((self.OWN, "ad_hoc"), (oid(77), "base_config"), (None, "base_config"), ("", "base_config")):
-            now = situation(History(), subject(1), gates={"unit": UNIT}, config_oid=config_oid)
-            self.assertEqual(policy.gate_authority(now, "unit"), expected, config_oid)
-
-    def test_a_target_that_has_moved_wants_the_merge_here_too(self):
-        gates, moved = {"unit": dict(UNIT, merged_argv=["sh", "merged.sh"])}, subject(1, tip=150)
-        merged = {"about": moved, "scope": "merged", "argv": ("sh", "merged.sh")}
-        self.check(["unit"], {}, about=moved, gates=gates)
-        self.check([], merged, about=moved, gates=gates)
-        self.check(["unit"], dict(merged, argv=("npm", "test")), about=moved, gates=gates)
-
-    def test_where_to_declare_one_when_there_is_none(self):
-        nothing = {"gates": {}, "config_oid": None}
-        self.check([], **nothing)
-        notes = "\n".join(self.found(**nothing).notes)
-        self.assertIn("no_base_gates: the target branch declares no gate", notes)
-        self.assertNotIn(".config", notes, "nothing on this computer has a say in it")
-        self.assertNotIn("gates_missing", policy.waivable(situation(History(), subject(1), floor=HIGH, **nothing)))
-
-    def test_where_the_gates_come_from_is_said_last(self):
-        def notes(**more):
+    def test_a_waiver_keeps_the_risk_that_was_said_with_it(self):
+        """Whatever it has let go then. Nobody can let it go today."""
+        for hold in ("gates_missing", "main_broken"):
             history = History()
-            history.review(subject(1))
-            history.start(amended(2), state="abandoned")
-            return evaluate(situation(history, subject(1), non_default_target="refs/remotes/origin/dev", **more)).notes
-
-        nothing = notes()
-        self.assertEqual(nothing[-1], "no_gates_declared")
-        self.assertIn("ended without a result", nothing[0])
-        self.assertEqual(notes(config_oid=None), nothing, "nor is there a file that could declare any")
-        self.assertEqual(notes(gates={"unit": UNIT}), nothing[:-1], "the target declares it, and that goes without saying")
-        self.assertEqual(notes(gates={"unit": UNIT, "slow": SLOW}, config_oid=self.OWN), [
-            "auto_gate_advisory: unit: it did not run on this tree (add .cofleet.json to enforce)",
-            *nothing[:-1],
-            "gates_discovered: unit, slow, from the files of the target, because it declares no gate"])
-
-
-class Evidence(unittest.TestCase):
-    """The runs that a delivery names: each decides for a gate that is declared."""
-
-    def check(self, expected, *runs, about=None, risk="routine", **more):
-        """`expected` are the places of the runs in the row."""
-        history = History()
-        made = [history.gate(**dict({"about": subject(1)}, **run))["id"] for run in runs]
-        found = policy.gate_evidence(situation(history, about or subject(1), **dict({"gates": {"unit": UNIT}}, **more)), risk)
-        self.assertEqual(found, [made[place] for place in expected])
-
-    def test_a_declared_gate_and_nothing_else(self):
-        self.check([])
-        self.check([0], {})
-        self.check([1], {"name": "x", "argv": ("true",), "authority": "ad_hoc"}, {}, {"argv": ("true",), "authority": "ad_hoc"})
-        self.check([], {}, gates={})
-        self.check([], {"about": amended(5)})
-        self.check([], {"config": oid(78)})
-
-    def test_the_last_run_decides(self):
-        self.check([2], {}, {"outcome": "failed"}, {})
-        self.check([], {}, {"outcome": "failed"})
-
-    def test_the_merge_with_the_target_as_it_is_goes_before_head(self):
-        moved = subject(1, tip=150)
-        merged = {"about": moved, "scope": "merged"}
-        for risk in ("routine", "high"):
-            self.check([1], {}, merged, about=moved, risk=risk)
-            self.check([0], merged, {}, about=moved, risk=risk)
-            self.check([], {}, dict(merged, outcome="failed"), about=moved, risk=risk)
-        self.check([0], {}, about=moved)
-        self.check([], {}, about=moved, risk="high")
-        self.check([1], merged, {}, about=subject(1, tip=160))
-
-    def test_each_gate_by_itself(self):
-        slow = {"name": "slow", "argv": ("npm", "run", "e2e")}
-        self.check([1, 0], slow, {}, gates={"unit": UNIT, "slow": SLOW}, risk="high")
-        self.check([0], {}, dict(slow, outcome="failed"), gates={"unit": UNIT, "slow": SLOW}, risk="high")
-        own, both = {"authority": "ad_hoc", "config": DiscoveredGates.OWN}, {"unit": UNIT, "slow": SLOW}
-        self.check([0, 1], own, dict(slow, **own), dict(slow, config=own["config"]), risk="high", gates=both, config_oid=own["config"])
-        self.check([2], own, dict(slow, **own), dict(slow), risk="high", gates=both)
+            history.waive(subject(1), hold, gate_ids=["unit"], config_oid=oid(77), declared_risk="high")
+            for about in (subject(1), amended(2)):
+                self.assertEqual(evaluate(situation(history, about)).risk, "high", (hold, about["head_tree"]))
+            self.assertNotIn(hold, policy.WAIVABLE)
 
 
 class Others(unittest.TestCase):
@@ -2120,10 +1465,8 @@ class Others(unittest.TestCase):
         history.review(subject(1), outcome="changes_requested", findings=[finding()], reviewed_from=oid(900))
         history.review(subject(1), reviewed_from=oid(900), not_checkable=("a.png",))
         history.start(subject(1))
-        history.add("main_broken", None, {"action": "armed", "target_ref": "refs/remotes/origin/main", "reason": REASON})
         self.assertEqual(holds(history, subject(1), floor=HIGH, corrupt=["x.json"]), [
-            "corrupt_receipt", "active_review_in_flight", "main_broken", "open_blocking", "partial_review", "review_missing",
-            "second_family_missing"])
+            "corrupt_receipt", "active_review_in_flight", "open_blocking", "partial_review", "review_missing", "second_family_missing"])
 
     def test_a_run_that_has_not_ended(self):
         history = self.approved()
@@ -2133,20 +1476,6 @@ class Others(unittest.TestCase):
         found = evaluate(situation(history, subject(1)))
         self.assertEqual(found.holds, [])
         self.assertIn("ended without a result and still counts", found.notes[0])
-
-    def test_a_target_that_is_broken(self):
-        history = self.approved()
-        body = {"action": "armed", "target_ref": "refs/remotes/origin/main", "reason": REASON}
-        history.add("main_broken", None, dict(body, target_ref="refs/remotes/origin/dev"))
-        self.assertEqual(holds(history, subject(1)), [])
-        history.add("main_broken", None, body)
-        self.assertEqual(holds(history, subject(1)), ["main_broken"])
-        history.waive(subject(1), "main_broken")
-        self.assertEqual(holds(history, subject(1)), [])
-        history.add("main_broken", None, body)
-        self.assertEqual(holds(history, subject(1)), ["main_broken"], "it broke once more, after the waiver")
-        history.add("main_broken", None, dict(body, action="cleared"))
-        self.assertEqual(holds(history, subject(1)), [])
 
     def test_a_waiver_is_for_one_tree_and_one_target(self):
         for hold in ("review_missing", "second_family_missing"):
@@ -2197,8 +1526,8 @@ class Others(unittest.TestCase):
     def test_what_can_be_waived_now(self):
         history = History()
         self.assertEqual(policy.waivable(situation(history, subject(1))), {"review_missing": ()})
-        now = situation(history, subject(1), floor=HIGH, run_cap=1, corrupt=["x"], gates={"unit": UNIT})
-        self.assertEqual(policy.waivable(now), {"review_missing": (), "second_family_missing": (), "gates_missing": ("unit",), "risk_floor": ()})
+        now = situation(history, subject(1), floor=HIGH, run_cap=1, corrupt=["x"])
+        self.assertEqual(policy.waivable(now), {"review_missing": (), "second_family_missing": (), "risk_floor": ()})
         history.start(subject(1))
         self.assertIn("run_cap", policy.waivable(now))
         history.waive(subject(1), "run_cap")
@@ -2385,10 +1714,9 @@ class Disputed(TempCase):
 
     def test_on_high_risk_it_is_one_vote_of_two(self):
         self.ask(self.found(), "claude", "gemini")
-        self.history.gate(subject(1))
-        self.assertEqual(holds(self.history, subject(1), floor=HIGH, gates={"unit": UNIT}), ["second_family_missing"], "a dispute is no blind look")
+        self.assertEqual(holds(self.history, subject(1), floor=HIGH), ["second_family_missing"], "a dispute is no blind look")
         self.history.review(subject(1), source="host")
-        self.assertEqual(holds(self.history, subject(1), floor=HIGH, gates={"unit": UNIT}), [])
+        self.assertEqual(holds(self.history, subject(1), floor=HIGH), [])
 
     def test_all_that_it_has_found_has_to_be_none(self):
         first, second = self.found(names=("F1", "F2"))
@@ -2847,61 +2175,6 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(policy.Lineage(about).blocking_trees()), 1, "for the same target it may as well have been the parent, so it counts")
 
 
-class Repair(unittest.TestCase):
-    """A change that mends the broken target. Its gates tell that, when they pass on the merge of both."""
-
-    ARMED = {"action": "armed", "target_ref": "refs/remotes/origin/main", "reason": REASON}
-    MERGED = {"scope": "merged"}
-
-    def now(self, *runs, before=(), about=None, **more):
-        history = History()
-        history.review(subject(1))
-        history.review(subject(1), source="host")
-        for run in before:
-            history.gate(subject(1), **run)
-        history.add("main_broken", None, self.ARMED)
-        for run in runs:
-            history.gate(subject(1), **run)
-        return situation(history, about or subject(1), **dict({"gates": {"unit": UNIT}}, **more))
-
-    def check(self, expected, *runs, **more):
-        found = evaluate(self.now(*runs, **more))
-        self.assertEqual([hold.code for hold in found.holds], expected, (runs, more))
-        self.assertEqual(any(note.startswith("main_broken_repair: ") for note in found.notes), "main_broken" not in expected)
-
-    def test_it_goes_when_its_gates_pass_on_the_merge(self):
-        self.check(["main_broken", "gates_missing"])
-        self.check(["main_broken"], {})
-        self.check([], self.MERGED)
-        self.check([], {"outcome": "failed", "scope": "merged"}, self.MERGED)
-        self.check(["main_broken", "gates_missing"], self.MERGED, {"outcome": "failed", "scope": "merged"})
-        self.check(["main_broken"], before=[self.MERGED])
-        self.check(["main_broken", "gates_missing"], self.MERGED, about=subject(1, tip=150))
-
-    def test_all_that_it_needs_have_to_pass(self):
-        both, slow = {"unit": UNIT, "slow": SLOW}, {"name": "slow", "argv": ("npm", "run", "e2e"), "scope": "merged"}
-        self.check([], self.MERGED, gates=both)
-        self.check(["main_broken", "gates_missing"], self.MERGED, gates=both, floor=HIGH)
-        self.check([], self.MERGED, slow, gates=both, floor=HIGH)
-
-    def test_without_a_gate_nothing_tells_that_it_mends_anything(self):
-        self.check(["main_broken"], self.MERGED, gates={})
-
-    def test_a_gate_whose_paths_it_does_not_touch_has_to_pass_as_well(self):
-        """What broke the target may lie anywhere, so one that is for other files is no gate less."""
-        scoped = {"unit": dict(UNIT, paths=["web/**"])}
-        self.check(["main_broken", "gates_missing"], gates=scoped)
-        self.check(["main_broken"], {}, gates=scoped)
-        self.check([], self.MERGED, gates=scoped)
-        self.check([], self.MERGED, gates=scoped, floor=HIGH)
-
-    def test_which_gates_are_still_to_run(self):
-        self.assertEqual(policy.gates_for_repair(self.now({})), ("unit",), "it passed on HEAD, and that does not do")
-        self.assertEqual(policy.gates_for_repair(self.now(self.MERGED)), ())
-        history = History()
-        self.assertEqual(policy.gates_for_repair(situation(history, subject(1), gates={"unit": UNIT})), (), "nothing is broken")
-
-
 class NextActions(TempCase):
     """What `verify` and `status` say can be done now. All of it follows from the receipts, and nothing that is named would be refused."""
 
@@ -2915,7 +2188,7 @@ class NextActions(TempCase):
         return self.history.review(subject(tree), **dict(given, **more))["body"]["finding_index"][0]["uid"]
 
     def plan(self, about=None, **more):
-        now = situation(self.history, about or subject(1), **dict({"gates": {"unit": UNIT}}, **more))
+        now = situation(self.history, about or subject(1), **more)
         found = policy.next_actions(now)
         self.assertEqual(policy.next_actions(now, evaluate(now)), found, "the same receipts give the same steps")
         for one in found:
@@ -2939,43 +2212,44 @@ class NextActions(TempCase):
 
     def test_a_change_that_nobody_has_looked_at(self):
         self.assertEqual(self.plan(), [
-            {"action": "run_review", "reviewer": "claude", "mode": "blind", "command": "review --author <family> --backend claude"},
-            {"action": "run_gate", "gates": ["unit"], "why": "unit: it did not run on this tree", "command": "gate"}])
-        self.assertEqual(self.names(floor=HIGH, codex_enabled=True), ["run_review claude blind", "run_review codex blind", "run_gate"], "all side by side")
-        self.assertEqual(self.names(floor=HIGH), ["run_review claude blind", "run_review host blind", "run_gate"])
+            {"action": "run_review", "reviewer": "claude", "mode": "blind", "command": "review --author <family> --backend claude"}])
+        self.assertEqual(self.names(floor=HIGH, codex_enabled=True), ["run_review claude blind", "run_review codex blind"], "both side by side")
+        self.assertEqual(self.names(floor=HIGH), ["run_review claude blind", "run_review host blind"])
         self.assertEqual(self.plan(floor=HIGH)[1]["command"], "review --author <family> --export-view")
-        moved = self.plan(subject(1, tip=150), floor=HIGH)[-1]
-        self.assertEqual((moved["action"], moved["merged"], moved["command"]), ("run_gate", True, "gate --merged"))
+        self.assertEqual(self.plan(subject(1, tip=150), floor=HIGH), self.plan(floor=HIGH), "a target that has moved alone asks for nothing else")
+
+    def test_a_risk_that_only_the_call_names_goes_along(self):
+        """No receipt says it yet, so the next call has to."""
+        for more, is_named in (({"declared": "high"}, True), ({"declared": "high", "floor": HIGH}, False), ({"floor": HIGH}, False)):
+            self.assertEqual([one["command"].endswith(" --risk high") for one in self.plan(**more)], [is_named] * 2, more)
 
     def test_who_has_written_it_is_not_asked_first(self):
         self.history.start(subject(1), authors=("claude",), state="abandoned")
-        self.assertEqual(self.names(), ["run_review host blind", "run_gate"])
-        self.assertEqual(self.names(host_family=None, codex_enabled=True), ["run_review codex blind", "run_gate"])
+        self.assertEqual(self.names(), ["run_review host blind"])
+        self.assertEqual(self.names(host_family=None, codex_enabled=True), ["run_review codex blind"])
         self.assertIn("--author claude --backend codex", self.plan(host_family=None, codex_enabled=True)[0]["command"])
 
     def test_a_run_that_goes_on_is_not_started_again(self):
         run = self.history.start(subject(1))
         found = self.plan(floor=HIGH)
         self.assertEqual(found[0], {"action": "wait_active_run", "runs": [run["id"]]})
-        self.assertEqual(self.names(floor=HIGH), ["wait_active_run", "run_review host blind", "run_gate"], "and the rest does not wait for it")
+        self.assertEqual(self.names(floor=HIGH), ["wait_active_run", "run_review host blind"], "and the rest does not wait for it")
 
     def test_when_nothing_holds_it(self):
         self.history.review(subject(1))
-        self.assertEqual(self.names(), ["run_gate"])
-        self.history.gate(subject(1))
         self.assertEqual(self.plan(), [{"action": "ready_to_ship"}])
 
     def test_a_finding_is_mended_or_disputed(self):
         uid = self.found()
         found = self.plan()
         self.assertEqual(found[0], {"action": "fix_findings", "findings": [uid]})
-        self.assertEqual(self.names(), ["fix_findings", "run_dispute_round claude delta?", "run_dispute_round host delta?"], "a gate would run on code that goes")
+        self.assertEqual(self.names(), ["fix_findings", "run_dispute_round claude delta?", "run_dispute_round host delta?"], "a review would be of code that goes")
         self.assertEqual(found[1]["command"], "review --author human --backend claude --delta --dispute --attach <rebuttal.md>")
         self.assertEqual(found[2]["command"], "review --author human --export-view --delta --dispute --attach <rebuttal.md>")
         self.history.dispute(subject(1), [uid], "claude")
         self.assertEqual(self.names(), ["fix_findings", "run_dispute_round host delta?"], "only who has not said anything yet")
         self.history.dispute(subject(1), [uid], "gemini")
-        self.assertEqual(self.names(), ["run_gate"], "its tree is approved by that")
+        self.assertEqual(self.names(), ["ready_to_ship"], "its tree is approved by that")
 
     def test_one_outside_the_change_is_disputed_first(self):
         uid = self.found(findings=[finding(file="src/other.py")])
@@ -3027,18 +2301,6 @@ class NextActions(TempCase):
         self.history.architect(subject(1), mode="rework")
         self.assertEqual([one["action"] for one in self.plan()], ["fix_findings"])
 
-    def test_gate_conflict_failure_and_explicit_high_risk(self):
-        self.history.review(subject(1))
-        self.history.gate(subject(1), scope="merged", outcome="conflict")
-        self.assertEqual([one["action"] for one in self.plan()], ["resolve_conflict"])
-        self.history.gate(subject(1), scope="merged", outcome="failed")
-        self.assertEqual([one["action"] for one in self.plan()], ["fix_gate"])
-        self.history = History(is_strict=True)
-        self.history.review(subject(1))
-        self.history.review(subject(1), source="host")
-        found = self.plan(declared="high", gates={"slow": SLOW})
-        self.assertEqual(found[-1]["command"], "gate --id slow")
-
     def test_who_does_not_agree_is_for_the_user(self):
         uid = self.found()
         self.history.dispute(subject(1), [uid], "claude")
@@ -3049,10 +2311,10 @@ class NextActions(TempCase):
     def test_code_that_has_changed_since_is_looked_at_again(self):
         uid = self.found()
         found = self.plan(subject(2))
-        self.assertEqual(self.names(subject(2)), ["run_delta claude delta", "run_gate"], "that run gives the vote as well")
+        self.assertEqual(self.names(subject(2)), ["run_delta claude delta"], "that run gives the vote as well")
         self.assertEqual((found[0]["findings"], found[0]["command"]), ([uid], "review --author human --backend claude --delta"))
         self.history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
-        self.assertEqual(self.names(subject(2)), ["run_gate"])
+        self.assertEqual(self.names(subject(2)), ["ready_to_ship"])
 
     def test_two_others_look_again_when_who_raised_it_is_away(self):
         uid = self.history.review(subject(1), family="openai", outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
@@ -3064,23 +2326,23 @@ class NextActions(TempCase):
     def test_a_delta_run_that_is_the_vote_too(self):
         """On high risk a blind run of Claude Code was there before, so its delta run settles the finding and gives the first vote."""
         self.found()
-        self.assertEqual(self.names(subject(2), floor=HIGH), ["run_delta claude delta", "run_review host blind", "run_gate"])
+        self.assertEqual(self.names(subject(2), floor=HIGH), ["run_delta claude delta", "run_review host blind"])
 
     def test_a_delta_run_by_a_family_that_did_not_write_the_change(self):
         """Claude wrote it and has found something too, and so has to settle that. The vote is for Codex, which has looked at it blindly."""
         codex = dict(SecondDelta.CODEX, authors=("claude",))
         uid = self.found(authors=("claude",))
         self.history.review(subject(1), **codex)
-        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_delta claude delta", "run_review codex delta", "run_gate"])
+        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_delta claude delta", "run_review codex delta"])
         self.history.review(subject(2), mode="delta", authors=("claude",), dispositions={uid: "fixed"})
-        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_review codex delta", "run_gate"], "nothing is open, and its vote is missing")
+        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_review codex delta"], "nothing is open, and its vote is missing")
         self.history.review(subject(2), mode="delta", dispositions={uid: "fixed"}, not_checked=(gap(),), **codex)
-        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_review codex blind", "run_gate"], "with a gap it was none")
+        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_review codex blind"], "with a gap it was none")
 
     def test_who_has_to_settle_a_finding_gives_the_vote_as_well(self):
         self.history.review(subject(1))
         self.history.review(subject(1), outcome="changes_requested", findings=[finding()], **SecondDelta.CODEX)
-        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_delta codex delta", "run_gate"])
+        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_delta codex delta"])
 
     def both_looked(self):
         """Claude Code and Codex have approved tree 1 blindly, and tree 2 is of high risk."""
@@ -3091,23 +2353,23 @@ class NextActions(TempCase):
     def test_on_high_risk_each_is_asked_for_the_delta_run_that_is_missing(self):
         high, second = {"floor": HIGH, "codex_enabled": True}, "run_review codex delta"
         self.both_looked()
-        self.assertEqual(self.names(subject(2), **high), ["run_review claude delta", second, "run_gate"])
+        self.assertEqual(self.names(subject(2), **high), ["run_review claude delta", second])
         self.history.review(subject(2), mode="delta", outcome="timeout")
-        self.assertEqual(self.names(subject(2), **high), ["run_review claude delta", second, "run_gate"], "that was no answer")
+        self.assertEqual(self.names(subject(2), **high), ["run_review claude delta", second], "that was no answer")
         self.history.review(subject(2), mode="delta")
-        self.assertEqual(self.names(subject(2), **high), [second, "run_gate"], "Claude Code has given its vote")
+        self.assertEqual(self.names(subject(2), **high), [second], "Claude Code has given its vote")
         self.history.review(subject(2), outcome="invalid", mode="delta", reasons=("refused_by_model",), **SecondDelta.CODEX)
-        self.assertEqual(self.names(subject(2), **high), ["run_review codex blind", "run_gate"], "who refused is asked for the other kind")
+        self.assertEqual(self.names(subject(2), **high), ["run_review codex blind"], "who refused is asked for the other kind")
         self.both_looked()
         self.history.waive(subject(2), "second_family_missing")
-        self.assertEqual(self.names(subject(2), **high), ["run_review claude blind", "run_gate"], "no delta run does alone here")
+        self.assertEqual(self.names(subject(2), **high), ["run_review claude blind"], "no delta run does alone here")
 
     def test_after_a_delta_run_that_was_no_vote_a_blind_one_is_next(self):
         for more in ({"not_checked": (gap(),)}, {"not_checkable": ("logo.png",)}, {"model": None}, {"outcome": "changes_requested"}):
             for known, others in (({}, []), ({"floor": HIGH, "codex_enabled": True}, ["run_review codex delta"])):
                 self.both_looked()
                 self.history.review(subject(2), mode="delta", **more)
-                self.assertEqual(self.names(subject(2), **known), ["run_review claude blind", *others, "run_gate"], (more, known))
+                self.assertEqual(self.names(subject(2), **known), ["run_review claude blind", *others], (more, known))
 
     def test_the_line_is_stopped(self):
         for tree in (1, 2, 3):
@@ -3128,19 +2390,18 @@ class NextActions(TempCase):
 
     def test_what_only_the_user_can_decide(self):
         self.history.start(subject(1), state="abandoned")
-        found = self.plan(gates={}, run_cap=1)
+        found = self.plan(run_cap=1)
         self.assertEqual([(one["action"], one["reason"]) for one in found], [("escalate_human", "run_cap")])
         self.history = History()
         found = self.plan(floor=HIGH, host_family=None)
-        self.assertEqual([(one["action"], one.get("reason")) for one in found], [("escalate_human", "independent_reviewer_unavailable"), ("run_gate", None)])
+        self.assertEqual([(one["action"], one.get("reason")) for one in found], [("escalate_human", "independent_reviewer_unavailable")])
         self.history.review(subject(1))
         self.history.review(subject(1), source="host")
-        found = self.plan(floor=HIGH, gates={})
+        found = self.plan(floor=HIGH)
         self.assertEqual(found, [{"action": "ready_to_ship"}])
 
     def test_what_somebody_has_to_look_at(self):
         self.history.review(subject(1), not_checkable=("build.bin",))
-        self.history.gate(subject(1))
         [found] = self.plan()
         self.assertEqual((found["action"], found["gaps"]), ("inspect_coverage_gap", ["build.bin (binary)"]))
         now = situation(self.history, subject(1), corrupt=["x.json"])
@@ -3148,18 +2409,8 @@ class NextActions(TempCase):
         about = subject(1, files=("src/a.py", "src/b.py"))
         self.history = History()
         self.history.review(about)
-        [found] = self.plan(about, gates={}, require_architect_for={"paths": ["src/**"]})
+        [found] = self.plan(about, require_architect_for={"paths": ["src/**"]})
         self.assertEqual((found["action"], found["command"]), ("run_architect", "architect --mode upfront --prompt <brief.md>"))
-
-    def test_a_broken_target(self):
-        self.history.review(subject(1))
-        self.history.gate(subject(1))
-        self.history.add("main_broken", None, Repair.ARMED)
-        found = self.plan()
-        self.assertEqual([one["action"] for one in found], ["resolve_main_broken", "run_gate"])
-        self.assertEqual((found[1]["gates"], found[1]["command"]), (["unit"], "gate --merged"))
-        self.history.gate(subject(1), scope="merged")
-        self.assertEqual(self.plan(), [{"action": "ready_to_ship"}])
 
     def test_a_branch_that_goes_to_another_one(self):
         """Its last receipt says so, and the caller has not. Everything is told as asked, and before that how to ask."""
@@ -3173,12 +2424,12 @@ class NextActions(TempCase):
         self.assertEqual((first["action"], first["base"], first["command"]), ("check_base_ref", onto, "verify --base " + onto))
         self.assertFalse([note for note in evaluate(situation(self.history, subject(1))).notes if note.startswith("base_ref_mismatch")])
         there = self.plan(subject(1, target=onto), non_default_target="refs/remotes/origin/main")
-        self.assertEqual([one["command"].endswith(" --base " + onto) for one in there], [True, True], "each call names it from then on")
+        self.assertEqual([one["command"].endswith(" --base " + onto) for one in there], [True], "each call names it from then on")
 
     def test_a_step_for_people(self):
         for action, expected in (
             ({"action": "ready_to_ship"}, "ready_to_ship"),
-            ({"action": "run_gate", "gates": ["unit", "e2e"], "merged": True, "command": "gate --merged"}, "run_gate: unit, e2e -> cofleet.py gate --merged"),
+            ({"action": "wait_active_run", "runs": ["s-1", "s-2"]}, "wait_active_run: s-1, s-2"),
             ({"action": "escalate_human", "reason": "run_cap", "why": "w"}, "escalate_human (run_cap)"),
             ({"action": "run_dispute_round", "reviewer": "host", "mode": "delta", "early_stop": ["out_of_scope"], "findings": ["f-1"], "command": "review"},
              "run_dispute_round (host, delta, out_of_scope): f-1 -> cofleet.py review"),
@@ -3377,71 +2628,12 @@ class V11Policy(unittest.TestCase):
         sit = situation(history, now, delivered_ids=frozenset((s_p["id"], r_p["id"])), impl_links=impl_links)
         self.assertIn("claude", policy.Lineage(sit).authors)
 
-    def test_moved_target_requires_merged_path_gate_on_routine_and_waived_main_broken_keeps_gates(self):
-        # F1: Routine risk with a path-scoped gate passed on HEAD must re-run on --merged once the target moved into its paths, or nobody knows where.
-        gates = {"core": {"argv": ["npm", "test"], "required_for": "all", "paths": ["src/core/**"]}}
-        before, after = subject(1, files=("src/core/a.py", "src/app.py")), subject(1, tip=101, files=("src/core/a.py", "src/app.py"))
-        h1 = History()
-        h1.review(before)
-        h1.gate(before, "core", "passed", "head")
-        self.assertEqual(holds(h1, before, gates=gates), [])
-        self.assertEqual(holds(h1, after, gates=gates), ["gates_missing"])
-        self.assertEqual(policy.gate_evidence(situation(h1, after, gates=gates), "routine"), [])
-        for path, held in (("src/core/b.py", ["gates_missing"]), ("docs/b.md", [])):
-            known = merge_diffs(("src/core/a.py", "src/app.py"), frozenset((path,)), tip=101)
-            self.assertEqual(holds(h1, after, gates=gates, merge_diffs=known), held, path)
-        # F2: Waiving only main_broken while target is still armed must NOT drop a failing path-scoped gate into out-of-scope.
-        web_gates = {"web": {"argv": ["npm", "test"], "required_for": "all", "paths": ["web/**"]}}
-        now = subject(2, files=("src/app.py",))
-        h2 = History()
-        h2.review(now)
-        h2.add("main_broken", None, {"action": "armed", "target_ref": now["target_ref"], "reason": "broken"})
-        h2.gate(now, "web", "failed", "merged")
-        h2.waive(now, "main_broken")
-        self.assertEqual(holds(h2, now, gates=web_gates), ["gates_missing"])
-
-    def test_stale_head_failure_schedules_merged_gate_when_target_moved(self):
-        # F1: When target moves and a gate requires a merged run (paths or high risk), a stale HEAD failure must schedule run_gate --merged, not fix_gate.
-        path_gates = {"core": {"argv": ["npm", "test"], "required_for": "all", "paths": ["src/core/**"]}}
-        before, after = subject(1, files=("src/core/app.py",)), subject(1, tip=101, files=("src/core/app.py",))
-        h1 = History()
-        h1.review(after)
-        h1.gate(before, "core", "failed", "head")
-        v1 = evaluate(situation(h1, after, gates=path_gates))
-        self.assertIn("the target has moved; run it with --merged", v1.holds[0].text)
-        p1 = policy.next_actions(situation(h1, after, gates=path_gates))
-        self.assertEqual([a["action"] for a in p1], ["run_gate"])
-        self.assertTrue(p1[0]["merged"])
-        # High risk without paths also ignores stale HEAD failure once target moves.
-        h2 = History()
-        h2.review(after)
-        h2.review(after, source="host")
-        h2.gate(before, "unit", "failed", "head")
-        p2 = policy.next_actions(situation(h2, after, floor=HIGH, gates={"unit": UNIT}))
-        self.assertEqual([a["action"] for a in p2], ["run_gate"])
-        self.assertTrue(p2[0]["merged"])
-        # Routine risk without paths: a stale HEAD failure after target movement also schedules run_gate --merged (matching bare gate),
-        # while a HEAD pass on routine non-path gates still stays valid, and coexisting path gates are scheduled together.
-        h3 = History()
-        h3.review(after)
-        h3.gate(before, "unit", "failed", "head")
-        both_gates = {"unit": UNIT, "core": {"argv": ["npm", "test"], "required_for": "all", "paths": ["src/core/**"]}}
-        v3 = evaluate(situation(h3, after, gates=both_gates))
-        self.assertIn("unit: the target has moved; run it with --merged", v3.holds[0].text)
-        p3 = policy.next_actions(situation(h3, after, gates=both_gates))
-        self.assertEqual([a["action"] for a in p3], ["run_gate"])
-        self.assertTrue(p3[0]["merged"])
-        self.assertEqual(p3[0]["gates"], ["unit", "core"])
-        # Armed main_broken on an unmoved target with a distinct merged_argv must schedule run_gate --merged, not fix_gate on HEAD failure.
-        h4 = History()
-        h4.review(before)
-        web = {"web": {"argv": ["npm", "test"], "merged_argv": ["sh", "merged.sh"], "required_for": "all", "paths": ["web/**"]}}
-        h4.gate(before, "web", "failed", "head")
-        h4.add("main_broken", None, {"action": "armed", "target_ref": before["target_ref"], "reason": "broken"})
-        p4 = policy.next_actions(situation(h4, before, gates=web))
-        self.assertEqual([a["action"] for a in p4], ["resolve_main_broken", "run_gate"])
-        self.assertTrue(p4[1]["merged"])
-        self.assertEqual(p4[1]["gates"], ["web"])
+    def test_which_files_the_paths_of_the_target_name(self):
+        """In whatever capitals, a deleted one too, and from the root on."""
+        rules = ["Src/Core/**", "*.lock", "src/ΧΡΗΣ*.py"]
+        for path, expected in (("src/core/a.py", True), ("SRC/core/deep/A.py", True), ("yarn.lock", True), ("src/ΧΡΗΣΤΗΣ.py", True),
+                               ("src/b.py", False), ("src/core.py", False), ("lib/src/core/a.py", False), ("web/yarn.lock", False)):
+            self.assertEqual(policy._touched(rules, [{"path": path, "status": "D", "new_oid": None}]), [path] if expected else [], path)
 
 
 class BlindOnceVoteRule(unittest.TestCase):
@@ -3457,8 +2649,7 @@ class BlindOnceVoteRule(unittest.TestCase):
         u3, u4 = r2["body"]["finding_index"][0]["uid"], c2["body"]["finding_index"][0]["uid"]
         history.review(subject(3), mode="delta", dispositions={u3: "fixed"})
         history.review(subject(3), mode="delta", dispositions={u4: "fixed"}, **SecondDelta.CODEX)
-        history.gate(subject(3))
-        self.assertEqual(holds(history, subject(3), floor=HIGH, gates={"unit": UNIT}), [])
+        self.assertEqual(holds(history, subject(3), floor=HIGH), [])
 
     def test_routine_two_rounds_then_clean_non_author_delta_clears(self):
         history = History()
@@ -3467,21 +2658,19 @@ class BlindOnceVoteRule(unittest.TestCase):
         r2 = history.review(subject(2), mode="delta", outcome="changes_requested", dispositions={u1: "fixed"}, findings=[finding("F2")])
         u2 = r2["body"]["finding_index"][0]["uid"]
         history.review(subject(3), mode="delta", dispositions={u2: "fixed"})
-        history.gate(subject(3))
-        self.assertEqual(holds(history, subject(3), gates={"unit": UNIT}), [])
+        self.assertEqual(holds(history, subject(3)), [])
 
     def test_anchor_with_material_gap_still_anchors_clean_delta(self):
         history = History()
         r1 = history.review(subject(1), outcome="changes_requested", findings=[finding("F1")], not_checked=(gap("schema"),))
         u1 = r1["body"]["finding_index"][0]["uid"]
         history.review(subject(2), mode="delta", dispositions={u1: "fixed"})
-        history.gate(subject(2))
-        self.assertEqual(holds(history, subject(2), gates={"unit": UNIT}), [])
+        self.assertEqual(holds(history, subject(2)), [])
 
-    def test_clean_blind_then_gate_only_fix_allows_delta_without_prior_findings(self):
+    def test_clean_blind_then_check_only_fix_allows_delta_without_prior_findings(self):
         history = History()
         history.review(subject(1))
-        now = situation(history, subject(2), gates={"unit": UNIT})
+        now = situation(history, subject(2))
         self.assertEqual(policy.to_recheck(now, "cli", "claude"), [])
         plan = policy.next_actions(now)
         self.assertEqual((plan[0]["action"], plan[0]["reviewer"], plan[0]["mode"]), ("run_review", "claude", "delta"))
@@ -3539,8 +2728,7 @@ class BlindOnceVoteRule(unittest.TestCase):
         u2 = h1["body"]["finding_index"][0]["uid"]
         history.review(subject(2), risk="high")
         history.review(subject(2), mode="delta", dispositions={u1: "fixed", u2: "fixed"}, **SecondDelta.CODEX)
-        history.gate(subject(2))
-        self.assertEqual(holds(history, subject(2), floor=HIGH, gates={"unit": UNIT}), ["second_family_missing"])
+        self.assertEqual(holds(history, subject(2), floor=HIGH), ["second_family_missing"])
 
     def test_second_full_delta_after_open_or_gap_never_replaces_blind_vote(self):
         # Routine: open first full delta consumes the single delta vote attempt on tree 2; second delta closes finding but needs blind vote.
@@ -3549,45 +2737,40 @@ class BlindOnceVoteRule(unittest.TestCase):
         u1 = r1["body"]["finding_index"][0]["uid"]
         h1.review(subject(2), mode="delta", outcome="changes_requested", dispositions={u1: "open"})
         h1.review(subject(2), mode="delta", dispositions={u1: "fixed"})
-        h1.gate(subject(2))
-        self.assertEqual(holds(h1, subject(2), gates={"unit": UNIT}), ["review_missing"])
+        self.assertEqual(holds(h1, subject(2)), ["review_missing"])
         # Material gap on first full delta also consumes the vote attempt even if a later delta runs clean.
         h2 = History()
         r2 = h2.review(subject(1), outcome="changes_requested", findings=[finding("F1")])
         u2 = r2["body"]["finding_index"][0]["uid"]
         h2.review(subject(2), mode="delta", dispositions={u2: "fixed"}, not_checked=(gap("schema"),))
         h2.review(subject(2), mode="delta", dispositions={u2: "fixed"})
-        h2.gate(subject(2))
-        self.assertEqual(holds(h2, subject(2), gates={"unit": UNIT}), ["review_missing"])
+        self.assertEqual(holds(h2, subject(2)), ["review_missing"])
         # Timed-out delta does NOT consume the vote attempt; retry settles cleanly.
         h3 = History()
         r3 = h3.review(subject(1), outcome="changes_requested", findings=[finding("F1")])
         u3 = r3["body"]["finding_index"][0]["uid"]
         h3.review(subject(2), mode="delta", outcome="timeout")
         h3.review(subject(2), mode="delta", dispositions={u3: "fixed"})
-        h3.gate(subject(2))
-        self.assertEqual(holds(h3, subject(2), gates={"unit": UNIT}), [])
+        self.assertEqual(holds(h3, subject(2)), [])
 
     def test_high_risk_waived_first_or_partial_vote_asks_codex_blind_not_delta(self):
         # Waived review_missing: Codex delta cannot form a pair, so plan asks codex blind (before and even if a Codex delta exists).
         h1 = History()
         h1.review(subject(1), risk="high", **SecondDelta.CODEX)
         h1.waive(subject(2), "review_missing")
-        h1.gate(subject(2))
-        s1 = situation(h1, subject(2), floor=HIGH, gates={"unit": UNIT}, codex_enabled=True)
+        s1 = situation(h1, subject(2), floor=HIGH, codex_enabled=True)
         self.assertFalse(policy.Lineage(s1).awaits_delta("openai"))
         p1 = policy.next_actions(s1)
         self.assertEqual([(a["action"], a.get("reviewer"), a.get("mode")) for a in p1], [("run_review", "codex", "blind")])
         h1.review(subject(2), mode="delta", **SecondDelta.CODEX)
-        p1_after = policy.next_actions(situation(h1, subject(2), floor=HIGH, gates={"unit": UNIT}, codex_enabled=True))
+        p1_after = policy.next_actions(situation(h1, subject(2), floor=HIGH, codex_enabled=True))
         self.assertEqual([(a["action"], a.get("reviewer"), a.get("mode")) for a in p1_after], [("run_review", "codex", "blind")])
         # Waived partial_review: Claude has only a partial vote, so Codex delta cannot pair either -> asks codex blind.
         h2 = History()
         h2.review(subject(1), risk="high", **SecondDelta.CODEX)
         h2.review(subject(2), reviewed_from=oid(900), risk="high")
         h2.waive(subject(2), "partial_review")
-        h2.gate(subject(2))
-        s2 = situation(h2, subject(2), floor=HIGH, gates={"unit": UNIT}, codex_enabled=True)
+        s2 = situation(h2, subject(2), floor=HIGH, codex_enabled=True)
         self.assertFalse(policy.Lineage(s2).awaits_delta("openai"))
         p2 = policy.next_actions(s2)
         self.assertEqual([(a["action"], a.get("reviewer"), a.get("mode")) for a in p2], [("run_review", "codex", "blind")])

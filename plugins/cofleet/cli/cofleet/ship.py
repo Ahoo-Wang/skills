@@ -207,7 +207,7 @@ def _evidence_ids(situation: policy.Situation, risk: str) -> tuple:
     stands_on = [first, second] if any(vote and vote["body"]["mode"] == "delta" for vote in (first, second)) else line.approvals()
     reviews = sorted({r["id"] for r in stands_on if r})
     waivers = sorted(w["id"] for w in line.waivers if line.same_tree(w))
-    return reviews, sorted(policy.gate_evidence(situation, risk)), waivers
+    return reviews, waivers
 
 
 def _check_forge_repo_matches(push_url: str, forge_repo: str) -> None:
@@ -333,10 +333,10 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
     pr_action, pr_number, existing, kept = _check_pr_target(client, base_short, branch, req, title, body_bytes)
     is_new = pr_action == "create"  # only then does the PR get what was scanned for it
     overlaps, overlapping = _check_overlaps(repo, client, base_short, branch, data, verdict.risk, req.auto_merge)
-    warnings += kept + overlapping + [n for n in verdict.notes if n.startswith("auto_gate_advisory: ")]
+    warnings += kept + overlapping
     for warn in warnings:
         say("cofleet: warning: " + warn)
-    reviews, gates, waivers = _evidence_ids(situation, verdict.risk)
+    reviews, waivers = _evidence_ids(situation, verdict.risk)
     now = base.now_ns()
     plan = {
         "schema_version": 1, "repo_id": store.repo_id, "push_url": push_url,
@@ -347,7 +347,8 @@ def _evaluate_plan(repo: gitio.Repo, store: receipts.Store, settings: dict, req:
         "title_digest": sha256(title.encode("utf-8", "surrogateescape")) if is_new else None,
         "body_digest": sha256(body_bytes) if is_new else None,
         "labels": list(labels) if is_new else [],
-        "effective_risk": verdict.risk, "review_receipt_ids": reviews, "gate_receipt_ids": gates, "waiver_ids": waivers,
+        "effective_risk": verdict.risk, "review_receipt_ids": reviews, "waiver_ids": waivers,
+        "gate_receipt_ids": [],  # whether the change was tested is for the forge to say; the schema still has it
         "force_rewrite": req.force_rewrite, "auto_merge_requested": req.auto_merge,
         "overlap_waived": False,  # nobody is asked any more; the schema still has it
         "overlaps": overlaps, "warnings": warnings, "created_ns": now, "expires_ns": now + _plan_ttl_ns(),
@@ -426,8 +427,8 @@ def _text_file(data: bytes):
 
 
 def _post_update_comment(client: forge.Forge, pr_number: int, plan: dict) -> None:
-    text = "Updated PR head to `%s` (tree `%s`, risk `%s`, reviews=%d, gates=%d).\n" % (
-        plan["head_sha"][:12], plan["head_tree"][:12], plan["effective_risk"], len(plan["review_receipt_ids"]), len(plan["gate_receipt_ids"]))
+    text = "Updated PR head to `%s` (tree `%s`, risk `%s`, reviews=%d).\n" % (
+        plan["head_sha"][:12], plan["head_tree"][:12], plan["effective_risk"], len(plan["review_receipt_ids"]))
     try:
         with _text_file(text.encode("utf-8")) as path:
             client.comment_pr(pr_number, path)

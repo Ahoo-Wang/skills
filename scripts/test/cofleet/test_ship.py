@@ -1,7 +1,6 @@
 import sys; sys.dont_write_bytecode = True
 import contextlib
 import io
-import json
 import os
 import signal
 import subprocess
@@ -18,7 +17,7 @@ SHIP_CLI = sup.CLI
 
 
 class ShipRepoCase(sup.TempCase):
-    """Repository backed by a real local bare remote `origin` + pre-seeded passing review/gate receipts."""
+    """Repository backed by a real local bare remote `origin` + pre-seeded passing review receipts."""
 
     def setUp(self):
         super().setUp()
@@ -54,13 +53,6 @@ class ShipRepoCase(sup.TempCase):
         self._git(self.repo, "commit", "-q", "--allow-empty", *(["--amend"] if amend else []), "-m", message)
         return self._git(self.repo, "rev-parse", "HEAD")
 
-    def declare(self, **gates):
-        """The target declares these gates from now on. The change stays where it began, so what was said of it before still holds."""
-        self._git(self.repo, "checkout", "-q", "main")
-        self.commit("gates", {".cofleet.json": json.dumps({"schema_version": 1, "gates": gates})})
-        self._git(self.repo, "push", "-q", "origin", "main")
-        self._git(self.repo, "checkout", "-q", "feat/x")
-
     def store(self):
         repo = gitio.open_repo(self.repo)
         rid, _ = gitio.repo_id(repo, {})
@@ -93,25 +85,10 @@ class ShipRepoCase(sup.TempCase):
         }, **said))
         return store.load().of("review")[-1]["id"]
 
-    def approve_head(self, *, high_risk=False, with_gate=False):
+    def approve_head(self, *, high_risk=False):
         self.vote(author="gemini", risk="high" if high_risk else "routine")
         if high_risk:
             self.vote("host", risk="high")
-            repo, store = self.store()
-            subject = gitio.load_subject(repo, "main").data
-            if with_gate:
-                config_blob = gitio.base_file(repo.root, subject["target_tip"], ".cofleet.json")
-                store.append("gate", subject, {
-                    "gate_id": "unit", "scope": "head", "authority": "base_config",
-                    "config_oid": config_blob[0] if config_blob else None, "argv": ["true"],
-                    "tested_tree": subject["head_tree"], "outcome": "passed", "child_exit": 0,
-                    "timeout_sec": 60, "duration_ms": 10, "cleanup": "confirmed", "log_path": None, "log_sha256": None,
-                })
-            else:
-                store.append("waiver", subject, {
-                    "hold": "gates_missing", "finding_uids": [], "gate_ids": ["*"], "gaps": None,
-                    "config_oid": None, "reason": sup.REASON, "confirmation": {"method": "tty", "at_ns": base.now_ns()},
-                })
 
     def run_ship(self, *args, forge_dir=None, extra_env=None, data=None):
         given = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
@@ -186,85 +163,32 @@ class ShipTests(ShipRepoCase):
         self.assertEqual(len(d_ledger.of("shipped")), 1)
         self.assertEqual(d_ledger.of("shipped")[0]["body"]["plan_digest"], plan["plan_digest"])
 
-    def test_a_delivery_names_only_the_runs_that_a_declared_gate_stands_on(self):
-        self.approve_head()
-        head = self._git(self.repo, "rev-parse", "HEAD")
-        _, store = self.store()
+    def test_a_delivery_names_no_gate(self):
+        """Whether a change was tested is for the forge to say, whatever a receipt from before tells. A plan that still names one is another plan."""
+        self.approve_head(high_risk=True)
+        head, (repo, store) = self._git(self.repo, "rev-parse", "HEAD"), self.store()
+        subject = gitio.load_subject(repo, "main").data
+        store.append("gate", subject, {
+            "gate_id": "unit", "scope": "head", "authority": "base_config", "config_oid": None, "argv": ["true"], "tested_tree": subject["head_tree"],
+            "outcome": "passed", "child_exit": 0, "timeout_sec": 60, "duration_ms": 10, "cleanup": "confirmed", "log_path": None, "log_sha256": None})
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
-
-        def gate(*args):
-            ran = self.run_ship("gate", "--base", "main", *args)
-            self.assertEqual(ran.code, 0, str(ran))
-            return store.load().of("gate")[-1]["id"]
-
-        def named():
-            ran = self.run_ship("ship", "--plan", "--base", "main", "--title", "T", "--body-file", self.body_file, "--json",
-                                forge_dir=fdir, extra_env={"COFLEET_FORGE": "github"})
-            self.assertEqual(ran.code, 0, str(ran))
-            return ran.result()["gate_receipt_ids"]
-
-        gate("--id", "x", "--", "true")
-        self.assertEqual(named(), [], "nobody has declared that one")
-        self.declare(unit={"argv": ["true"]})
-        first = gate("--id", "unit")
-        gate("--id", "unit", "--", "sh", "-c", "true")
-        self.assertEqual(named(), [first], "nor this command for it")
-        last = gate("--id", "unit")
-        self.assertEqual(named(), [last])
-
-        # The target moves on. A run on the merge with it says more than the one on HEAD before.
-        self._git(self.repo, "checkout", "-q", "main")
-        self.commit("upstream", {"other.txt": "o\n"})
-        self._git(self.repo, "push", "-q", "origin", "main")
-        self._git(self.repo, "checkout", "-q", "feat/x")
-        self.assertEqual(named(), [last])
-        merged = gate("--id", "unit", "--merged")
-        self.assertEqual(named(), [merged])
-        gate("--id", "unit")
-        self.assertEqual(named(), [merged])
-
-    def test_high_risk_goes_out_with_a_gate_of_the_target(self):
-        self.approve_head(high_risk=True, with_gate=True)  # that run is of a gate that nobody has declared
-        head = self._git(self.repo, "rev-parse", "HEAD")
-        _, store = self.store()
-        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
-        args = ("ship", "--plan", "--base", "main", "--risk", "high", "--title", "T", "--body-file", self.body_file, "--json")
+        words = ("ship", "--base", "main", "--title", "T", "--body-file", self.body_file, "--json")
         more = {"forge_dir": fdir, "extra_env": {"COFLEET_FORGE": "github"}}
-        self.assertEqual(self.run_ship(*args, **more).code, 0, "no declared gates is a note, not a hold")
-        self.declare(unit={"argv": ["true"], "required_for": "high"})
-        self.assertEqual(self.run_ship(*args, **more).error, "gates_missing")
-        self.assertEqual(self.run_ship("gate", "--id", "unit").code, 0)
-        self.assertEqual(self.run_ship(*args, **more).error, "gates_missing", "the target has moved, so a run on HEAD does not do")
-        self.assertEqual(self.run_ship("gate", "--id", "unit", "--merged").code, 0)
-        ran = self.run_ship(*args, **more)
+        ran = self.run_ship(*words, "--plan", **more)
         self.assertEqual(ran.code, 0, str(ran))
-        self.assertEqual(ran.result()["gate_receipt_ids"], [store.load().of("gate")[-1]["id"]])
+        plan = ran.result()
+        self.assertEqual((plan["effective_risk"], plan["gate_receipt_ids"], plan["waiver_ids"], plan["warnings"]), ("high", [], [], []))
 
-    def test_high_risk_goes_out_with_a_gate_that_was_found(self):
-        """The target declares none, and its files say how it is tested. So nobody has to set or to waive anything."""
-        self._git(self.repo, "checkout", "-q", "main")
-        self.put(os.path.join(self.repo, "mvnw"), "#!/bin/sh\ntest \"$*\" = test\n", 0o755)
-        self.commit("maven", {"pom.xml": "<project/>\n"})
-        self._git(self.repo, "push", "-q", "origin", "main")
-        self._git(self.repo, "checkout", "-q", "feat/x")
-        self._git(self.repo, "rebase", "-q", "main")
-        self.commit("java change", {"src/App.java": "class App {}\n"})
-        self.approve_head(high_risk=True, with_gate=True)  # a run of a gate by another name
-        head = self._git(self.repo, "rev-parse", "HEAD")
-        _, store = self.store()
-        fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
-        args = ("ship", "--plan", "--base", "main", "--risk", "high", "--title", "T", "--body-file", self.body_file, "--json")
-        more = {"forge_dir": fdir, "extra_env": {"COFLEET_FORGE": "github"}}
-        before = self.run_ship(*args, **more)
-        self.assertEqual(before.code, 0, "auto-discovered gates are advisory and do not block ship")
-        self.assertTrue(any("auto_gate_advisory: maven-test:" in w for w in before.result()["warnings"]), before.result()["warnings"])
-        self.assertEqual(self.run_ship("gate", "--id", "maven-test").code, 0)
-        ran = self.run_ship(*args, **more)
-        self.assertEqual(ran.code, 0, str(ran))
-        self.assertFalse(any("auto_gate_advisory:" in w for w in ran.result()["warnings"]), ran.result()["warnings"])
-        made = store.load().of("gate")[-1]
-        self.assertEqual((made["body"]["argv"], made["body"]["authority"]), (["./mvnw", "test"], "ad_hoc"))
-        self.assertEqual((ran.result()["effective_risk"], ran.result()["gate_receipt_ids"], ran.result()["waiver_ids"]), ("high", [made["id"]], []))
+        before = dict(plan, gate_receipt_ids=[store.load().of("gate")[0]["id"]])
+        before["plan_digest"] = ship._plan_digest(before)
+        base.durable_write(ship._plans_dir(store), before["plan_digest"] + ".json", base.canonical(before) + b"\n")
+        ran = self.run_ship(*words, "--expect-plan", before["plan_digest"], **more)
+        self.assertEqual((ran.code, ran.error), (20, "plan_drift"), str(ran))
+        self.assertIn("plan inputs drifted (gate_receipt_ids)", ran.err)
+        self.assertEqual(self._git(self.remote, "rev-parse", "--verify", "--quiet", "refs/heads/feat/x", check=False), "", "nothing was pushed")
+
+        ran = self.run_ship(*words, "--expect-plan", plan["plan_digest"], **more)
+        self.assertEqual((ran.code, ran.result()["gate_receipt_ids"]), (0, []), str(ran))
 
     def test_a_delivery_names_the_delta_run_that_it_stands_on(self):
         """On high risk that is no approval of its own, and all the same it is why the change may go out."""
@@ -273,8 +197,6 @@ class ShipTests(ShipRepoCase):
                   finding_index=[{"uid": uid, "id": broken["id"], "blocking": True}])
         head = self.commit("fix", {"src/app.py": "def one():\n    return 3\n"})
         delta = self.vote(risk="high", mode="delta", report=sup.report(dispositions={uid: "fixed"}))
-        self.declare(unit={"argv": ["true"]})
-        self.assertEqual(self.run_ship("gate", "--base", "main").code, 0)
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
 
         def ship():
@@ -297,8 +219,6 @@ class ShipTests(ShipRepoCase):
         self.vote(risk="high", codex=True)
         head, settled = self.commit("fix", {"src/app.py": "def one():\n    return 3\n"}), sup.report(dispositions={uid: "fixed"})
         ours, theirs = (self.vote(risk="high", mode="delta", codex=codex, report=settled) for codex in (False, True))
-        self.declare(unit={"argv": ["true"]})
-        self.assertEqual(self.run_ship("gate", "--base", "main").code, 0)
         fdir = install_fake_forge(self, self._gh_rules(head), tools=("gh",))
 
         def ship():
@@ -1066,14 +986,11 @@ class OneStepTests(ShipRepoCase):
 
     def test_what_happens_while_the_body_is_read_is_seen(self):
         """stdin can take for ever. What was looked up before it would be old by then: the plan, HEAD, and what holds the change."""
-        def target(action):
-            return lambda: self.store()[1].append("main_broken", None, {
-                "action": action, "target_ref": "refs/remotes/origin/main", "reason": sup.REASON})
-
+        broken = os.path.join(self.store()[1].receipts, "%020d-gate-g-%s.json" % (1, "e" * 16))
         self.meanwhile(ship_scan, "read_body", (
             ("plan_expired", *self.clock()),
             ("review_missing", lambda: self.commit("nobody has seen this", {"README.md": "# Other\n"}), self.back),
-            ("main_broken", target("armed"), target("cleared")),
+            ("corrupt_receipt", lambda: self.put(broken, "{", 0o600), lambda: os.unlink(broken)),
         ))
 
     def test_what_happens_right_before_the_push_stops_it(self):

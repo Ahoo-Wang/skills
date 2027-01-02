@@ -3,8 +3,8 @@ name: cross-review
 description: >-
   Have a committed change reviewed blind according to risk (one non-author vote on routine, two families on high), and see what still
   holds it before it is pushed. Use for "review my branch", "is this ready to push", "cross-model review", "check whether
-  the findings are fixed", "run the gate", and before any push of a branch that others will rely on. Not for reviewing a
-  change that is not committed, for style alone, or for pushing and opening pull requests.
+  the findings are fixed", and before any push of a branch that others will rely on. Not for reviewing a change that is not
+  committed, for style alone, for running tests, or for pushing and opening pull requests.
 ---
 
 # Cross-model blind review
@@ -30,9 +30,8 @@ The last line on stdout is always `COFLEET_DONE {"command":…,"outcome":…,"re
 its `exit` and `outcome`, not by the prose above it. Why something was refused stands on stderr as
 `cofleet: error[CODE]: …`.
 
-Unified CLI commands: `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive`, `main-broken`, `status`, `scan`,
-`ship`, `outcome`, `retro` (Claude Code primary; optional review-only `--backend codex`). Use `architect-implement` for
-design/implementation, `multi-lane-swarm` for `/swarm` lanes, and `ship-pr` for `scan`/`ship`/`outcome`/`retro`.
+Unified CLI commands: `doctor`, `review`, `architect`, `implement`, `verify`, `waive`, `status`, `scan`, `ship`, `outcome`,
+`retro` (Claude Code primary; optional review-only `--backend codex`). Use `architect-implement` for design/implementation, `multi-lane-swarm` for `/swarm` lanes, and `ship-pr` for `scan`/`ship`/`outcome`/`retro`.
 
 ## Pick the mode
 
@@ -55,7 +54,7 @@ Who does what, when nothing else is said:
   names who to ask; start no extra reviewer.
 - **Claude Code** (Opus 5.6, `xhigh`) is first; **Codex** (`gpt-6.3-astra`, `xhigh`) is the second family or the lone vote for
   Claude's code.
-- **Host (you):** run builds, tests, gates, red-before-fix, and a quick consumer sweep—reviewers only read.
+- **Host (you):** run builds, tests, red-before-fix, and a quick consumer sweep—reviewers only read, and the CLI runs no tests.
 - **`blind-critic`:** off-board subagent (`invoke_subagent`) on a snapshot; third view, or second family without Codex.
 
 ## Before the first run
@@ -90,7 +89,7 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --task 
   (translate for the user only in chat), and leave out your own reasoning, your doubts, and what an earlier review found:
   with it the review is not blind.
 - `--base REF` when the change does not go to the default branch of `origin`, as a lane that stands on another branch. Then pass
-  the same `REF` to `review`, `gate`, `verify` and `ship` alike. When you forget it, the note `base_ref_mismatch` names the one
+  the same `REF` on every call of `review`, `verify`, `waive` and `ship`. When you forget it, the note `base_ref_mismatch` names the one
   that the last receipt of this branch was for: without it, findings and runs of the branch below count as yours.
 - It takes minutes, and may take up to 45 of them. Start it in the background, and wait for the DONE line. Do not start a
   second one for the same tree, and do not end it yourself: one that hangs ends by itself. `--timeout` can only raise the
@@ -111,12 +110,11 @@ declared `not_checked` (`material: true`) surfaces are emitted as `not_checked_m
 (though such a run still closes no serious finding and never counts as a delta vote). A picture or a font that is what its name
 says, a file that the change deletes, and a long line in a document are no gap. A snapshot of a test, an SVG, a minified file
 and a long line in `AGENTS.md` or a skill still are when nobody could read them. That a reviewer ran no test is none either:
-it can only read, and the gates do that.
+it can only read, and CI does that.
 
 ## High-risk review
 
-It takes two approvals of the same tree, from two families of models, and gates that ran. Each family reads the change blind
-once, and [after that](#after-findings) a clean `--delta` run of the CLI is its vote. The second one comes from a family that
+It takes two approvals of the same tree, from two families of models. Each family reads the change blind once, and [after that](#after-findings) a clean `--delta` run of the CLI is its vote. The second one comes from a family that
 wrote no part of the change, for as long as such a one can be asked: when Gemini wrote it, take `--backend codex` and not a
 critic on Gemini. The order is up to you, and [high-risk.md](./references/high-risk.md) has the whole way:
 
@@ -139,7 +137,6 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --import-host-report /a
    that is no Gemini model, add its family, such as `--host-family claude`. Without either of the two flags the import is
    refused. The token in the report says which export it belongs to, so `--run` can be left out. The report has to come
    within 30 minutes.
-3. The gates, see [Gates](#gates).
 
 ## After findings
 
@@ -150,8 +147,8 @@ A finding is open until something closes it. A new review that does not mention 
    `out_of_contract`, do not patch for it: [dispute it](#when-a-finding-is-wrong) on the same tree before committing.
 2. Mend the cause of the rest, look for the same defect elsewhere, and commit. One commit for all of them is better than one
    each, because every new tree needs its approval anew.
-3. Have the findings checked. This is refused while the code is the same as when they were found. After a fix for a gate alone
-   the same call is for the vote, and needs no finding:
+3. Have the findings checked. This is refused while the code is the same as when they were found. After a fix for a failed check
+   alone the same call is for the vote, and needs no finding:
 
 ```bash
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py review --author gemini --delta
@@ -224,70 +221,38 @@ To rethink the approach:
    to be waived for it. After that only the user can go on, and `next_actions` says `escalate_human`.
 3. Commit the redesign, and go on as [after findings](#after-findings): the old findings are still open.
 
-## Gates
-
-A gate is a command that the **target branch** declares in `.cofleet.json`. What the change itself writes into that file
-counts only once it is merged. When the target declares none, the CLI takes the usual test command of the files that the
-target branch has, such as `npm test`, `./gradlew test` or `./mvnw test`:
-[Gates that nobody declares](./references/workflow.md#gates-that-nobody-declares). Nothing has to be set on this computer.
-
-```bash
-python3 -B -I /abs/path/to/cofleet/cli/cofleet.py gate
-```
-
-This runs every declared gate that still holds the change, one after the other, and ends with `ok` when there is none. It
-wants a clean worktree, and tests the tree of `HEAD` where it lies. Once the target has moved, or the gate ran on the merge
-before, it tests the merge with the target instead, in a temporary clone, where ignored files such as `node_modules` are
-missing. A gate may have a command of its own for that, [`merged_argv`](./references/workflow.md#on-the-merge).
-
-`--merged` takes the merge at once. `--id unit` runs one gate, also one that has passed, and on `HEAD` unless you add
-`--merged`. When a gate ran on both, the merge decides. A command of your own behind `--` needs `--id`, and is recorded, but
-satisfies no gate.
-
-**Fast tests while mending, full `gate` at the end.** Run targeted fast tests by hand while mending, then `gate` on the final
-commit (manual runs never satisfy it).
-
-**Path-scoped gates.** When a gate's [`paths`](./references/workflow.md#declare-the-gates) match no changed file, `gate` skips it
-and `verify` notes `gates_out_of_scope: …` (mention this when reporting ready). A `repo` gate with `paths` keeps its pass after a
-commit or a move of the target while nothing in them differs from the tree that it tested (`gate_carried: …`). `auto` gates and
-those without `paths` never carry to another commit. While `main_broken` is armed or git cannot tell what the merge is, every gate
-for the risk has to pass on the merge.
-
-[workflow.md](./references/workflow.md) shows how to declare gates, and how to run reviews and gates side by side.
-
 ## Reading holds
 
 ```bash
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py verify
 ```
 
-Exit 0 means that nothing holds the change, and nothing else means that. Exit 20 lists all holds at once.
+Exit 0 means that the reviews of this tree are complete and nothing holds it, and nothing else means that. Exit 20 lists all
+holds at once.
+
+**Exit 0 does not mean that anything was tested.** The CLI runs no tests. Run the fast ones of what you touch while you mend, and
+the build and the tests of the repository once on the final commit. Whether the merge with the target passes, only the
+required checks of its CI say. When you report that a change is ready, say what you ran, and when the target requires no
+checks, say that nothing holds it to a test.
 
 `verify --json` lists `next_actions` by the same receipts and rules: follow it after a break instead of memory. Independent
-steps run side by side when quota allows (`run_cap` for reviews only; `gate` uses none and serializes via OS `flock` slots —
-[workflow.md](./references/workflow.md#side-by-side)), except `fix_findings`, `fix_gate` and `resolve_conflict`. `command`
-follows `cofleet.py` (fill in `<…>`); `optional` may be skipped. `ready_to_ship` repeats exit 0: re-run `verify` before `ship`.
+steps run [side by side](./references/workflow.md#side-by-side) when quota and `run_cap` allow, except `fix_findings`.
+`command` follows `cofleet.py` (fill in `<…>`); `optional` may be skipped. `ready_to_ship` repeats exit 0: re-run `verify`
+before `ship`. [workflow.md](./references/workflow.md) also has what a repository can declare in `.cofleet.json`.
 
 | Hold | What to do |
 |---|---|
 | `corrupt_receipt` | Show the user the file that it names. Nothing else helps, and nothing waives it |
 | `active_review_in_flight` | Wait, or import the report of the critic |
-| `main_broken` | The target is marked as broken. A change that mends it needs no waiver: run `gate --merged`, and once every gate passes on the merge it may go. Any other one waits |
 | `open_blocking` | [After findings](#after-findings) |
 | `partial_review` | The change began elsewhere when it was approved. Review it again |
 | `review_missing` | Run a review of this very tree, on `routine` risk by a family that wrote none of it: blind, unless [a delta run is enough](./references/high-risk.md#when-a-delta-run-is-enough) |
 | `second_family_missing` | Run `review --backend codex`, or export a snapshot for the blind critic. One of a family that wrote a part counts only when no other can be asked |
 | `coverage_gap` | Snapshot files could not be read as text: look at them yourself, and tell the user what they are. At its end stand the ids of the approvals that leave it open, `r-…` |
-| `gates_missing` | Run `gate`, which takes all that it names. When no gate matches a high-risk change, `verify` notes `no_base_gates` without holding delivery |
 | `architect_missing` | Target declares `require_architect_for`: run upfront design via [architect-implement](../architect-implement/SKILL.md) and link it, or ask the user to waive it |
 | `rework_cap` | Four states of this work had blocking findings, or more after a redesign. [When mending does not end](#when-mending-does-not-end) |
 
-Behind each gate stands where it comes from: `repo` when the target declares it, or `auto` when its files speak for it. A note
-holds nothing. But when no gate is listed, and the notes say `no_gates_declared`, nothing was tested on this computer: say so
-when you report that the change is ready.
-
-`main-broken arm --reason "…"` tells everybody who works in this repository on this computer that the target is broken,
-and `main-broken clear --reason "…"` takes it back.
+A note holds nothing.
 
 What nobody can mend, the user may let go. Say in the chat which hold it is and what it means, and run the command.
 Antigravity then asks the user about it, and that one answer counts: do not ask for a yes in the chat as well.
@@ -303,10 +268,8 @@ would run without that question: never do that. At a terminal the CLI asks by it
 nobody said yes: give the user the command that it prints, for a terminal of their own. After a no, leave it, and never run
 it in any other way.
 
-A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`, and `gates_missing`
-takes `--gate ID`. A waiver of a gate survives target movement only when `merge_base` and gate config are unchanged and the
-new target commits touch none of this change's files; overlapping drift or a config change ends it. With `--expect-head <SHA>`
-the call refuses with `plan_drift` when `HEAD` is another commit.
+A waiver is for this one tree, and only for what holds it now. `open_blocking` takes `--finding f-…`. With
+`--expect-head <SHA>` the call refuses with `plan_drift` when `HEAD` is another commit.
 
 `coverage_gap` takes `--review r-ID`, once for each approval that `verify` names behind the gaps. Name only those whose gaps
 you have shown to the user: Antigravity asks before the command begins, so these names alone tell what the yes was about.
@@ -318,8 +281,9 @@ too, and ask again. The waiver is for the gaps of these approvals alone: another
 - Never run `waive` for a hold that you can mend, and never word the reason so that it hides something.
 - Never work around `confirmation_required`, and never type the answer of the user.
 - Never edit, delete or write a receipt or the report of a critic.
-- Never declare a gate in `.cofleet.json` that tests nothing, such as `true`, and never weaken one there to get a change
-  through. Show the user what you propose for that file: it says what counts as tested for everybody.
+- Never weaken `.cofleet.json` or a required check to get a change through. Show the user what you propose for that file: it
+  says for everybody what is of high risk and what needs a design.
+- Never pass off `verify` with exit 0 as tested.
 - Never tell a reviewer who wrote the change, what you think of it, or that it "only needs a quick look".
 - Never repeat a review of the same tree until one approves. Open findings stay, and the runs are counted. A dispute is one
   round, and never a way to have a real defect voted down.

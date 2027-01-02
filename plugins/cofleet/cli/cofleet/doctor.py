@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from cofleet import backends, base, config, gitio, policy, repos
+from cofleet import backends, base, config, gitio, policy
 from cofleet.backends import claude as _claude, codex_app_server as _codex
 from cofleet.base import PLUGIN_DIR, SwarmError
 from cofleet.receipts import Store, active_runs
@@ -89,14 +89,12 @@ def _repository(report: Report, cwd: str, settings: dict | None) -> Store | None
     report.facts["repository"] = {"id": name, "root": repo.root, **({"warning": warning} if warning else {})}
     report.look("receipts", receipts)
 
-    def gates():
+    def target() -> dict:
         ref, tip = gitio.resolve_target(repo, None)
-        found = repos.load(repo.root, tip)
-        source = "auto" if (found.oid or "").startswith("auto:") else "repo"
-        return {"target": ref, "gates": {gate_id: gate["required_for"] for gate_id, gate in found.gates.items()},
-                "sources": {gate_id: source for gate_id in found.gates}}
+        config.load_repo_config(gitio.base_file(repo.root, tip, config.REPO_CONFIG))  # raises for one that nobody can go by
+        return {"target": ref}
 
-    report.look("target", gates)
+    report.look("target", target)
     return stores[0] if stores else None
 
 

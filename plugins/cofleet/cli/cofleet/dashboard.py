@@ -13,20 +13,17 @@ from cofleet.base import SwarmError
 SCHEMA, LIVE_SCHEMA = "cofleet/dashboard-v1", "cofleet/dashboard-live-v1"
 MAX_BRANCH_SCANS = 20  # branches without a worktree that one call looks at, for each of them takes many calls of git
 # What waits for somebody, the most urgent first: for as long as one of the first is there, nobody can go by the rest.
-DECISIONS = ("corrupt_receipt", "main_broken", "crashed_run", "escalate_human", "stalled_run", "unknown_lane", "coverage_gap", "ready_to_ship")
+DECISIONS = ("corrupt_receipt", "crashed_run", "escalate_human", "stalled_run", "unknown_lane", "coverage_gap", "ready_to_ship")
 ASKED = {"escalate_human": "escalate_human", "inspect_coverage_gap": "coverage_gap", "ready_to_ship": "ready_to_ship"}  # which steps are for a person
 # The holds behind the reason of such a step, when that is not the code of the hold itself. Of several the first that is there comes first.
 BEHIND = {
-    "no_base_gates": ("gates_missing",), "dispute_impasse": ("open_blocking",),
-    "independent_reviewer_unavailable": ("partial_review", "review_missing", "second_family_missing"),
+    "dispute_impasse": ("open_blocking",), "independent_reviewer_unavailable": ("partial_review", "review_missing", "second_family_missing"),
 }
-MARKS = {"gates": lambda name: name if name == "*" else status._mark("gate", name)}  # what stands for a name with --redact; "*" is none
 # Where a lane stands, by the first step that has to be taken.
 STAGES = {
-    "inspect_corrupt_receipt": "blocked", "resolve_main_broken": "blocked", "escalate_human": "blocked", "inspect_coverage_gap": "blocked",
-    "inspect_worktree": "editing", "run_architect": "design", "fix_findings": "rework", "stop_the_line_rework": "rework", "fix_gate": "rework",
-    "resolve_conflict": "rework", "run_review": "review", "run_delta": "review", "run_dispute_round": "review", "run_gate": "gates",
-    "wait_active_run": "running", "ready_to_ship": "ready",
+    "inspect_corrupt_receipt": "blocked", "escalate_human": "blocked", "inspect_coverage_gap": "blocked", "inspect_worktree": "editing",
+    "run_architect": "design", "fix_findings": "rework", "stop_the_line_rework": "rework", "run_review": "review", "run_delta": "review",
+    "run_dispute_round": "review", "wait_active_run": "running", "ready_to_ship": "ready",
 }
 # Only what is named in these lists is taken over. So what somebody adds elsewhere one day is not shown before they have thought of --redact.
 LANE_KEYS = (
@@ -37,7 +34,7 @@ RUN_KEYS = (
     "run_id", "kind", "state", "source", "backend", "mode", "scope", "worktree_id", "head_sha", "started_ns", "last_output_ns", "elapsed_sec", "quiet_sec",
 )
 FINDING_KEYS, ANOMALY_KEYS = ("uid", "severity", "family"), ("code", "severity", "count", "value")
-SECTIONS = ("main_broken", "unmerged_shipped", "overlaps", "uncompared", "corrupt_receipts")
+SECTIONS = ("unmerged_shipped", "overlaps", "uncompared", "corrupt_receipts")
 
 
 @contextlib.contextmanager
@@ -205,11 +202,10 @@ def _offer(step: dict, fact: tuple, redact: bool) -> dict | None:
     if hold is None:
         return None
     gaps = policy.gaps_by_vote(line, verdict.risk) if hold == "coverage_gap" else {}
-    gates = sorted(present[hold]) if hold == "gates_missing" else []
     return {
         "hold": hold, "head_sha": situation.subject["head_sha"],
         "finding_uids": sorted(step.get("findings") or present[hold]) if hold == "open_blocking" else [],
-        "gate_ids": [MARKS["gates"](name) for name in gates] if redact else gates, "review_ids": sorted(gaps),
+        "gate_ids": [], "review_ids": sorted(gaps),  # a page that was opened before an update reads `gate_ids` without asking whether it is there
         "review_gaps": [{"review_id": name, "gaps": [status.REDACTED] * len(own) if redact else list(own)} for name, own in sorted(gaps.items())],
     }
 
@@ -237,8 +233,6 @@ def _decisions(payload: dict, crashed: list, facts: dict | None = None) -> list:
 
     if payload["corrupt_receipts"]:
         add("corrupt_receipt", "%d file(s) cannot be read, and nobody knows what they held" % len(payload["corrupt_receipts"]))
-    for one in payload["main_broken"]:
-        add("main_broken", "%s is marked as broken: %s" % (one["target_ref"], one["reason"]))
     for run in crashed:
         add("crashed_run", "implement run %s did not end cleanly; inspect its worktree, then run implement there again, which says how to go on" % run["run_id"],
             "wt:" + run["worktree_id"], run_id=run["run_id"])

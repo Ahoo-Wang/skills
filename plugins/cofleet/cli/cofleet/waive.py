@@ -12,7 +12,7 @@ from typing import Callable
 from cofleet import base, receipts
 from cofleet.base import CLI_DIR, SwarmError, say
 from cofleet.forge import DeliveryError
-from cofleet.policy import WAIVABLE, Lineage, Situation, bound_gap, gaps_by_vote, waivable, waived_gates
+from cofleet.policy import WAIVABLE, Lineage, Situation, bound_gap, gaps_by_vote, waivable
 from cofleet.receipts import Store, is_legacy_medium_only
 
 TTY_SECONDS = 120.0
@@ -98,37 +98,31 @@ def _check_votes(situation: Situation, votes: list) -> None:
     _refuse_news(["%s (%s)" % ("; ".join(gaps), name) for name, gaps in now.items() if name not in votes])
 
 
-def _named(holds: list, uids: list, gates: list, votes: list) -> dict:
-    """{hold: the findings or gates that the call names for it}, when every one can be waived and has the names that it needs."""
+def _named(holds: list, uids: list, votes: list) -> dict:
+    """{hold: the findings that the call names for it}, when every one can be waived and has the names that it needs."""
     if votes and "coverage_gap" not in holds:
         raise SwarmError("usage", "--review applies only when waiving coverage_gap")
     if uids and "open_blocking" not in holds:
         raise SwarmError("usage", "--finding applies only when waiving open_blocking")
-    if gates and "gates_missing" not in holds:
-        raise SwarmError("usage", "--gate applies only when waiving gates_missing")
-    found = {hold: set({"open_blocking": uids, "gates_missing": gates}.get(hold, ())) for hold in holds}
-    for hold, names in found.items():
+    for hold in holds:
         if hold not in WAIVABLE:
             raise SwarmError("usage", "%s cannot be waived; known: %s" % (hold, ", ".join(sorted(WAIVABLE))))
-        if hold in ("open_blocking", "gates_missing") and not names:
-            raise SwarmError("usage", "open_blocking takes --finding, gates_missing takes --gate, and nothing else takes either")
-    return found
+        if hold == "open_blocking" and not uids:
+            raise SwarmError("usage", "open_blocking takes --finding, and nothing else takes it")
+    return {hold: set(uids if hold == "open_blocking" else ()) for hold in holds}
 
 
 def _waived_before(situation: Situation, hold: str, names: set) -> dict | None:
     """The last waiver for this very tree that lets all of this go, as a call has left it that ended halfway."""
-    line = Lineage(situation)
-    if hold == "gates_missing" and not names <= waived_gates(line):
-        return None  # they are declared otherwise by now, or the target has moved
-    return next((w for w in reversed(line.waived(hold)) if names <= {*w["body"]["finding_uids"], *w["body"]["gate_ids"]}), None)
+    return next((w for w in reversed(Lineage(situation).waived(hold)) if names <= set(w["body"]["finding_uids"])), None)
 
 
-def _check_holds(situation: Situation, holds: list, uids: list, gates: list, votes: list) -> tuple:
+def _check_holds(situation: Situation, holds: list, uids: list, votes: list) -> tuple:
     """({hold to waive: its gaps, of the approvals in `votes`}, {hold that was waived before: its waiver}, what is said of the others).
     A waiver has to be about something that holds now, also a cap: one in reserve would lift it before anybody has met it. Only a call
     for several holds may name some that were waived already, so that it can be made again when not all of them were written."""
     present, fresh, given, gone = waivable(situation), {}, {}, []
-    for hold, names in _named(holds, uids, gates, votes).items():
+    for hold, names in _named(holds, uids, votes).items():
         unknown = names - set(present.get(hold, ()))
         if hold in present and not unknown:
             fresh[hold] = list(present[hold]) if hold == "coverage_gap" else []
@@ -155,11 +149,11 @@ def _open_gaps(situation: Situation) -> list:
     return [(vote_id, gap) for vote_id, gaps in gaps_by_vote(line, line.risk()[0]).items() for gap in gaps]
 
 
-def _waive_body(hold: str, uids: list, gates: list, reason: str, confirmation: dict, situation: Situation) -> dict:
+def _waive_body(hold: str, uids: list, reason: str, confirmation: dict, situation: Situation) -> dict:
     body = {
         "hold": hold, "finding_uids": uids if hold == "open_blocking" else [],
-        "gate_ids": gates if hold == "gates_missing" else [], "reason": reason, "confirmation": confirmation,
-        "config_oid": situation.config_oid if hold == "gates_missing" and gates else None,
+        "gate_ids": [],  # the first version of a waiver has to have it
+        "reason": reason, "confirmation": confirmation,
         "gaps": [bound_gap(*pair) for pair in _open_gaps(situation)] if hold == "coverage_gap" else None,
     }
     if situation.declared == "high":
@@ -182,7 +176,7 @@ def _write_all(store: Store, subject: dict, bodies: dict) -> dict:
     return written
 
 
-def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: str, hold, reason: str, uids: list, gates: list, votes: list,
+def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: str, hold, reason: str, uids: list, votes: list,
           expect_head: str | None = None) -> str:
     """Let one or more holds go under a single user confirmation, writing one standard waiver receipt per hold. The paths of these in
     the order of the holds, one on a line, with those from before when the same call has ended halfway. With `expect_head` only for that
@@ -190,10 +184,10 @@ def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: 
     reason = _check_reason(reason)
     _check_head(situation, expect_head)
     holds = [hold] if isinstance(hold, str) else list(dict.fromkeys(hold))
-    (fresh, given, _), subject = _check_holds(situation, holds, uids, gates, votes), situation.subject
+    (fresh, given, _), subject = _check_holds(situation, holds, uids, votes), situation.subject
     hold_label = ", ".join(holds)
     summary = "cofleet waive\n  repository: %s\n  tree:       %s\n  target:     %s\n  hold:       %s %s\n  reason:     %s" % (
-        store.repo_id, subject["head_tree"], subject["target_ref"], hold_label, " ".join([*uids, *gates, *votes]), reason)
+        store.repo_id, subject["head_tree"], subject["target_ref"], hold_label, " ".join([*uids, *votes]), reason)
     summary += "".join("\n  before:     %s was waived already, and is not once more" % name for name in given)
     summary += "".join("\n  gap:        " + _on_a_line(gap) for gap in fresh.get("coverage_gap", []))
     shown = _open_gaps(situation)
@@ -202,19 +196,11 @@ def waive(store: Store, situation: Situation, learn: Callable, argv: list, cwd: 
     with store.locked():
         known = learn(store._load_unlocked())
         _check_head(known, expect_head)
-        fresh, given, gone = _check_holds(known, holds, uids, gates, votes)
+        fresh, given, gone = _check_holds(known, holds, uids, votes)
         if "coverage_gap" in fresh:  # by the approval and not by its words: another one that says the same was not shown either
             _refuse_news(sorted({pair[1] for pair in _open_gaps(known) if pair not in shown}))
         for text in gone:
             say("cofleet: note: %s, so there is nothing to waive" % text)
         paths = {h: os.path.join(store.receipts, receipts._file_name(waiver)) for h, waiver in given.items()}
-        paths.update(_write_all(store, subject, {h: _waive_body(h, uids, gates, reason, confirmation, known) for h in fresh}))
+        paths.update(_write_all(store, subject, {h: _waive_body(h, uids, reason, confirmation, known) for h in fresh}))
         return "\n".join(paths[h] for h in holds if h in paths)
-
-
-def main_broken(store: Store, action: str, target_ref: str, reason: str | None) -> str:
-    """Tell everybody who works here that the target is broken, or no longer. Nobody has to confirm that."""
-    reason = _check_reason(reason)
-    say("cofleet: %s is marked as %s here" % (target_ref, "broken" if action == "arm" else "sound"))
-    return store.append("main_broken", None, {
-        "action": {"arm": "armed", "clear": "cleared"}[action], "target_ref": target_ref, "reason": reason})

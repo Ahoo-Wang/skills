@@ -8,11 +8,11 @@ import os
 import signal
 import sys
 
-from cofleet import align, base, config, dashboard, doctor, gate, gitio, policy, review, risk, ship_cli, waive, work
+from cofleet import align, base, config, dashboard, doctor, gitio, policy, review, risk, ship_cli, waive, work
 from cofleet.base import FAMILIES, OK, SwarmError, printable, say
 from cofleet.receipts import Store
 
-COMMANDS = ("doctor", "review", "architect", "implement", "gate", "verify", "waive", "main-broken", *ship_cli.COMMANDS)
+COMMANDS = ("doctor", "review", "architect", "implement", "verify", "waive", *ship_cli.COMMANDS)
 EXITS = {"changes_requested": base.CHANGES, "redesign_required": base.CHANGES}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AUTO_VIEW = "__AUTO__"  # what --export-view stands for without a directory; an empty name is a mistake of the caller
@@ -30,7 +30,7 @@ def _parsers() -> dict:
     parsers = {name: Parser(prog="cofleet.py " + name, allow_abbrev=False, add_help=False) for name in COMMANDS}
     for name in ("doctor", "review", "architect", "implement", "verify"):
         parsers[name].add_argument("--json", action="store_true", help="one line with the result before the last line")
-    for name in ("review", "architect", "gate", "verify", "waive", "main-broken"):
+    for name in ("review", "architect", "verify", "waive"):
         parsers[name].add_argument("--base", metavar="REF", help="the branch that the change goes to")
     for name in ("implement", "verify", "waive"):
         parsers[name].add_argument("-C", dest="worktree", metavar="WORKTREE", help="the worktree that it is about, when that is not the current directory")
@@ -55,9 +55,7 @@ def _parsers() -> dict:
     add("--run", metavar="s-ID", help="the exported run; without it the token of the report says which")
     add("--host-family", choices=("claude", "gemini", "openai"), help="that of the critic; without it that of the settings, if --host-model fits it")
     add("--host-model", metavar="NAME", help="what the critic ran on; an import needs this or --host-family")
-    parsers["gate"].add_argument("--id", help="one gate; without it every declared one that is missing")
-    parsers["gate"].add_argument("--merged", action="store_true", help="test the merge with the target")
-    for name in ("review", "architect", "implement", "gate"):
+    for name in ("review", "architect", "implement"):
         parsers[name].add_argument("--timeout", type=int, metavar="SEC")
     for name in ("architect", "implement"):
         add = parsers[name].add_argument
@@ -78,25 +76,15 @@ def _parsers() -> dict:
     add("--hold", required=True, action="append", metavar="CODE")
     add("--reason", required=True)
     add("--finding", action="append", default=[], metavar="UID")
-    add("--gate", action="append", default=[], metavar="ID")
     add("--review", action="append", default=[], metavar="r-ID", help="an approval whose gaps the user was shown, for coverage_gap")
     add("--expect-head", metavar="SHA", help="refuse when HEAD is another commit than the one that the user was shown")
-    parsers["main-broken"].add_argument("action", choices=("arm", "clear", "status"))
-    parsers["main-broken"].add_argument("--reason")
     ship_cli.configure_parsers(parsers)
     return parsers
 
 
 def _parse(argv: list) -> argparse.Namespace:
-    command = argv[0]
-    own, rest = argv[1:], None
-    if command == "gate" and "--" in own:
-        cut = own.index("--")
-        own, rest = own[:cut], own[cut + 1:]
-        if not rest:
-            raise SwarmError("usage", "there is no command behind --")
-    args = _parsers()[command].parse_args(own)
-    args.command, args.argv, args.rest = command, argv, rest
+    args = _parsers()[argv[0]].parse_args(argv[1:])
+    args.command, args.argv = argv[0], argv
     if getattr(args, "timeout", None) is not None and not 1 <= args.timeout <= 14400:
         raise SwarmError("usage", "--timeout is 1 to 14400 seconds")
     return args
@@ -208,25 +196,13 @@ def _review(args) -> tuple:
     return done.outcome, done.receipt, dict({key: done.body[key] for key in keys if key in done.body}, **gaps)
 
 
-def _gate(args) -> tuple:
-    if args.id is None and args.rest is not None:
-        raise SwarmError("usage", "a command behind -- needs --id, which says what gate it is run as")
-    place = _look(_place(), args)
-    about, limit = (place.repo, place.store, place.situation), place.config["gate"]["max_concurrent"]
-    if args.id is None:
-        return (*gate.run_missing(*about, timeout=args.timeout, merged=args.merged, max_concurrent=limit), None)
-    return (*gate.run(*about, gate.Order(args.id, args.rest, args.merged, args.timeout), max_concurrent=limit), None)
-
-
 def _verify(args) -> tuple:
     place = _look(_place(args.worktree), args)
-    now, found, subject = place.situation, policy.evaluate(place.situation), place.subject.data
-    source, steps = "auto" if (now.config_oid or "").startswith("auto:") else "repo", policy.next_actions(now, found)
-    sources = {name: source for name in now.gates}
+    found, subject = policy.evaluate(place.situation), place.subject.data
+    steps = policy.next_actions(place.situation, found)
     result = {
         "head_sha": subject["head_sha"], "head_tree": subject["head_tree"], "target_ref": subject["target_ref"],
         "target_tip": subject["target_tip"], "risk": found.risk, "reasons": found.reasons, "notes": found.notes,
-        "gate_sources": sources,
         "holds": [{"code": hold.code, "text": hold.text, "items": list(hold.items), "waivable": hold.code in policy.WAIVABLE} for hold in found.holds],
         "next_actions": steps,  # what follows from the holds; the exit code alone says whether the change may go
     }
@@ -235,7 +211,6 @@ def _verify(args) -> tuple:
     else:
         rows = ["change: %s onto %s (%s, as it was fetched last)" % (subject["head_sha"][:12], subject["target_ref"], subject["target_tip"][:12]),
                 "risk:   %s" % "; ".join([found.risk] + found.reasons[:8])]
-        rows += ["gates:  " + ", ".join("%s (%s)" % pair for pair in sources.items())] if sources else []
         rows += ["note:   " + note for note in found.notes]
         rows += ["hold:   %s: %s" % (hold.code, hold.text) for hold in found.holds]
         rows += ["next:   " + policy.action_text(step) for step in steps]
@@ -255,18 +230,8 @@ def _waive(args) -> tuple:
             known.subject = dict(known.subject, head_sha=gitio.line(place.repo.root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"))
         return known
 
-    return "recorded", waive.waive(place.store, place.situation, learn, args.argv, os.getcwd(), args.hold, args.reason, args.finding, args.gate, args.review,
+    return "recorded", waive.waive(place.store, place.situation, learn, args.argv, os.getcwd(), args.hold, args.reason, args.finding, args.review,
                                    expect_head=args.expect_head), None
-
-
-def _main_broken(args) -> tuple:
-    place = _place()
-    target_ref, _ = gitio.resolve_target(place.repo, args.base)
-    if args.action != "status":
-        return "recorded", waive.main_broken(place.store, args.action, target_ref, args.reason), None
-    said = [r["body"] for r in place.store.load().of("main_broken") if r["body"]["target_ref"] == target_ref][-1:]
-    _show("%s: %s" % (target_ref, "%s (%s)" % (said[0]["action"], said[0]["reason"]) if said else "nothing is known against it"))
-    return "ok", None, None
 
 
 def _architect(args) -> tuple:
@@ -303,8 +268,7 @@ def _implement(args) -> tuple:
 
 
 RUN = {
-    "doctor": _doctor, "review": _review, "architect": _architect, "implement": _implement, "gate": _gate,
-    "verify": _verify, "waive": _waive, "main-broken": _main_broken, **ship_cli.RUN,
+    "doctor": _doctor, "review": _review, "architect": _architect, "implement": _implement, "verify": _verify, "waive": _waive, **ship_cli.RUN,
 }
 
 

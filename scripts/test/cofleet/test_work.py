@@ -472,7 +472,7 @@ class WorkTests(sup.RepoCase):
         self.assertEqual([l["run_id"] for l in links], [arch_id])
         self.assertEqual((links[0]["branch"], links[0]["mode"], links[0]["had_diff"]), ("feat/designed", "upfront", False))
 
-        # 2) Target-branch require_architect_for gates implement pre-launch AND verify!
+        # 2) Target-branch require_architect_for holds implement pre-launch AND verify!
         self.on_target({".cofleet.json": json.dumps({
             "schema_version": 1,
             "require_architect_for": {"paths": ["core/**"], "min_modules": 2, "new_module": True},
@@ -528,8 +528,7 @@ class WorkTests(sup.RepoCase):
         """One whose work was delivered from this branch is used up, for both of them. Linked anew it counts again, for both of them."""
         from cofleet import receipts, work_ops
         self.trust()
-        self.on_target({".cofleet.json": json.dumps({
-            "schema_version": 1, "gates": {"unit": {"argv": ["true"]}}, "require_architect_for": {"paths": ["core/**"]}})})
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "require_architect_for": {"paths": ["core/**"]}})})
         self.git("checkout", "-q", "-B", "feat/x", "refs/remotes/origin/main")
         store, prompt = receipts.Store(sup.REPO_ID), self.put("p-core.md", "Work on the core.")
         implement = ("implement", "--contract", self.put("c-core.json", json.dumps({"allowed_paths": ["core/"]})), "--prompt", prompt)
@@ -555,7 +554,7 @@ class WorkTests(sup.RepoCase):
         campaign = design()
         lane("a")
         self.assertFalse(is_held())
-        self.ok("gate")  # a receipt about the work that is delivered now
+        self.confirmed("waive", "--hold", "review_missing", "--reason", sup.REASON)  # a receipt about the work that is delivered now
         self.publish()
 
         # The branch goes on with files of its own, so nothing but its name ties it to what was delivered.

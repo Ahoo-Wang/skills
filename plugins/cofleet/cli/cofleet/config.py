@@ -15,14 +15,10 @@ CLAUDE = {"model": None, "effort": "xhigh", "max_budget_usd": None, "timeout_sec
 CODEX = {"enabled": True, "model": None, "effort": "xhigh", "timeout_sec": 2700}
 HOST = {"enabled": True, "family": "gemini"}
 REVIEW = {"run_cap": 16, "view_max_files": 20000, "view_max_total_mb": 200}
-GATE_USER = {"max_concurrent": 3}
-GATE = {"required_for": "all", "timeout_sec": 1800}
 IDLE_SECONDS = 900
 
 
 class RepoConfig(NamedTuple):
-    oid: str | None
-    gates: dict
     high_risk_paths: list
     require_architect_for: dict | None = None
 
@@ -78,27 +74,25 @@ def _filled(defaults: dict, given: dict) -> dict:
 
 
 def load_user_config() -> dict:
-    """The settings with every default filled in. Without a file all of them are defaults."""
+    """The settings with every default filled in. Without a file all of them are defaults. What an older file says of `gate` is checked and let be."""
     path = os.path.join(config_dir(), "config.json")
     data = _own_file(path)
     given = _checked(data, "config.schema.json", "config_invalid", path) if data is not None else {}
     of_backends = given.get("backends", {})
     return {
         "claude": _filled(CLAUDE, of_backends.get("claude", {})), "codex": _filled(CODEX, of_backends.get("codex", {})),
-        "host": dict(HOST, **given.get("host", {})), "review": dict(REVIEW, **given.get("review", {})),
-        "gate": dict(GATE_USER, **given.get("gate", {})), "host_aliases": given.get("host_aliases", {}),
+        "host": dict(HOST, **given.get("host", {})), "review": dict(REVIEW, **given.get("review", {})), "host_aliases": given.get("host_aliases", {}),
     }
 
 
 def load_repo_config(found: tuple | None) -> RepoConfig:
-    """What the target branch declares; `found` is (object id, bytes) of the file there. HEAD cannot weaken it."""
+    """What the target branch declares; `found` is (object id, bytes) of the file there. HEAD cannot weaken it. `gates` of an older file do nothing,
+    but have to be of the right form all the same: nobody can go by a file of which a part is wrong."""
     if found is None:
-        return RepoConfig(None, {}, [], None)
-    oid, data = found
-    value = _checked(data, "repo-config.schema.json", "repo_config_invalid", REPO_CONFIG + " of the target branch")
-    gates = {name: dict(GATE, **gate) for name, gate in value.get("gates", {}).items()}
+        return RepoConfig([], None)
+    value = _checked(found[1], "repo-config.schema.json", "repo_config_invalid", REPO_CONFIG + " of the target branch")
     req_arch = value.get("require_architect_for")
-    return RepoConfig(oid, gates, value.get("high_risk_paths", []), req_arch if isinstance(req_arch, dict) else None)
+    return RepoConfig(value.get("high_risk_paths", []), req_arch if isinstance(req_arch, dict) else None)
 
 
 def _test_seconds(env, name: str) -> int | None:

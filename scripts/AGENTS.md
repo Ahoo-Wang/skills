@@ -8,8 +8,9 @@ a skill or manifest kept here. The rules for every change are in the
 ## cofleet
 
 `cofleet` is an out-of-the-box multi-model engineering delivery engine built
-on Antigravity's native `/swarm` runtime. It turns tasks into tested,
-independently blind-reviewed, merge-ready PRs with minimal human interruption.
+on Antigravity's native `/swarm` runtime. It turns tasks into independently
+blind-reviewed PRs, which the CI of the forge tests, with minimal human
+interruption.
 
 **Value priority (strictly ordered; when two things cannot both be had, the
 higher tier wins):**
@@ -17,8 +18,9 @@ higher tier wins):**
 1. **Hard redlines (never compromised):** irreversible harm (published secrets
    or private names, silently overwriting unseen remote commits), data loss or
    corruption, security, auth and isolation, independent blind review, real
-   tests and builds on the target branch, and every defect that the review
-   rules let block (targeting zero escaped defects).
+   tests and builds against the target branch (held by the forge, where its
+   branch protection requires the checks, and not by the CLI), and every defect
+   that the review rules let block (targeting zero escaped defects).
 2. **High-quality value delivery speed (core objective):** small single-topic
    PRs merged fast, >= 95% first-push green, zero-config out-of-the-box
    onboarding, autonomous multi-lane flow (no setup, no needless prompts, no
@@ -57,8 +59,13 @@ trust first, retro afterwards**—keep tasks flowing without needless interrupti
 or upfront preventive throttling, and tighten only when real receipts or `retro`
 prove a defect. The CLI enforces invariants an author would gain by skipping
 (isolation, locks, authorship, independent votes, serious-finding closing rules,
-target-branch gates, secret scan, CAS `ship`, and user waivers). Skills own
-engineering judgment, workflow choreography, and coordination. Before adding CLI
+secret scan, CAS `ship`, and user waivers). Skills own engineering judgment,
+workflow choreography, and coordination. The forge holds the test redline where
+its branch protection requires the checks: the CLI runs no tests, and `verify`
+with exit 0 says that the reviews are complete, not that anything was tested.
+What older versions have written of their own test runs still loads, and holds
+and releases nothing; the settings for these are checked for their form and
+ignored. Never bring a local runner of tests back beside CI. Before adding CLI
 policy logic or raising the module ceiling of `policy.py` or `receipts.py`
 (`scripts/test/cofleet.test.mjs`), verify the problem cannot be solved by
 deleting an existing CLI restriction or updating a Skill, and name either the
@@ -75,8 +82,8 @@ deleted rule or the receipts proving what breaks without it.
    deterministic `<= 10`-line single-file fixes, docs, and pure tests directly,
    without `architect`/`implement` but with non-author review, and dispatches
    complex/cross-module/high-risk work to Opus + Codex), all empirical execution
-   (Red-Before-Fix, quick consumer sweeps, builds, tests, local/merged gates,
-   `ship`, CI triage, `retro`), stateless `/swarm` coordination, and a
+   (Red-Before-Fix, quick consumer sweeps, builds, tests, `ship`, CI triage,
+   `retro`), stateless `/swarm` coordination, and a
    comparative third perspective in architecture and review where that helps
    (`blind-critic`, strictly off-board). The routing is a discipline of the
    skills: the CLI pins no model (`model` stays that of the program unless it is
@@ -143,17 +150,10 @@ deleted rule or the receipts proving what breaks without it.
    on, a growing fix (>100 net production lines or new parser/option table) is
    `redesign_required`; not having run tests is `material: false`. At the 3rd
    fix for the same root cause, remove the premise.
-   Gates run before speed (`target v2` unified workflow; live
-   `multi-lane-swarm` runs blind reviews and gates in parallel, while other live
-   skills allow different gate/review orders; the gates are those that
-   `.cofleet.json` of the target branch declares or, when it declares none, the
-   usual test commands found by the root files of that branch, and nothing set on
-   a computer adds or drops one; one with `paths` is wanted when the merge with
-   the target differs there from the merge base or the target, and keeps a pass
-   only from a tree that has the same in all of them, never by which run ended
-   last; every one is wanted while the target is broken or git cannot tell what
-   the merge is): targeted checks before commit, then parallel
-   blind reviews + full/merged gates, then one consolidated `implement` pass.
+   Tests run before speed (a discipline of the skills, which the CLI does not
+   check; `target v2` unified workflow): targeted tests before commit, then the
+   full tests and the blind reviews of the same commit in parallel, then one
+   consolidated `implement` pass, and CI on the merge after the push.
 3. **In-flight self-correction & 3-party consensus before human escalation:**
    Verify after `implement` before another `implement` (workflow discipline);
    live CLI enforces `rework_cap` at 4 distinct trees with blocking findings
@@ -172,7 +172,7 @@ deleted rule or the receipts proving what breaks without it.
    evidence, and the host never overrules. **Ask the user only when**
    (`target v2`; live CLI still requires confirmation for waivers such as
    `rework_cap`, and live skills also ask the user to choose an `architect`
-   design, agree to gates in `.cofleet.json`, and approve low-quota model
+   design, agree to what `.cofleet.json` declares, and approve low-quota model
    switches) the 3-model team still disagrees after examining evidence, when
    product/goal/contract trade-offs require owner judgment, or when an
    irreversible redline cannot be auto-fixed.

@@ -13,7 +13,7 @@ from unittest import mock
 
 from _support import CLI, CONVERSATION, REASON, REPO_ID, RepoCase, TempCase, clean_env, environment, finding, gap, report, tree_hash
 
-from cofleet import base, cli, config, gitio, policy, receipts, review, waive
+from cofleet import base, cli, gitio, receipts, waive
 from cofleet.base import SwarmError
 
 ARGV = ["waive", "--hold", "review_missing", "--reason", REASON]
@@ -356,9 +356,6 @@ class Commands(RepoCase):
         """On routine risk the last approval is relied on, and its gap was let go. With a higher risk that of the CLI counts as well, of which
         nobody was asked, although it says just the same."""
         self.trust()
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
-        self.git("rebase", "-q", "origin/main")
-        self.ok("gate")
         by_cli = self.vote("the schema")
         by_host = self.vote("the schema", source="host", family="gemini")
         self.confirmed(*WAIVE, "coverage_gap", "--review", by_host)
@@ -392,69 +389,9 @@ class Commands(RepoCase):
         self.confirmed(*WAIVE, "review_missing")
         self.assertIsNone(self.receipts().of("waiver")[0]["body"]["gaps"])
 
-    def test_a_target_without_gates(self):
-        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
-        found = self.ok("verify", "--json", code=20).result()
-        self.assertNotIn("gates_missing", [h["code"] for h in found["holds"]])
-        self.assertTrue(any(n.startswith("no_base_gates:") for n in found["notes"]), found["notes"])
-
-    def is_held(self):
-        """Whether `verify` misses a gate."""
-        return "hold:   gates_missing" in self.ok("verify", code=20).out
-
-    def test_a_gate_that_the_target_declares_anew_is_not_waived(self):
-        def declare(*argv):
-            self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": argv}}})})
-
-        declare("true")
-        self.confirmed(*WAIVE, "gates_missing", "--gate", "unit")
-        self.assertNotIn("hold:   gates_missing", self.ok("verify", code=20).out)
-        declare("make", "test")
-        self.assertIn("hold:   gates_missing", self.ok("verify", code=20).out)
-        self.confirmed(*WAIVE, "gates_missing", "--gate", "unit")
-        self.assertNotIn("hold:   gates_missing", self.ok("verify", code=20).out)
-
-    def test_a_waiver_of_a_gate_when_the_target_goes_on(self):
-        """The gates are the same as before all the way. What counts is whether the target has changed a file of the change, however many
-        commits it took for that."""
-        unit = {".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})}
-        self.on_target(unit)
-        self.confirmed(*WAIVE, "gates_missing", "--gate", "unit")
-        for number in range(2):
-            self.on_target({"other.txt": "%d\n" % number})
-            self.assertFalse(self.is_held(), number)
-        self.assertEqual(self.ok("gate").done["outcome"], "ok", "`gate` has nothing to run either")
-        apart = self.git("rev-parse", "origin/main")
-        self.on_target({"src/app.py": "def one():\n    return 4\n"})
-        self.assertTrue(self.is_held(), "both have changed that file")
-        self.on_target({"other.txt": "more\n"})
-        self.assertTrue(self.is_held(), "and that it was not the last commit changes nothing")
-        self.publish(apart)
-        self.assertFalse(self.is_held())
-        # The same gates on a target that was rewritten: nobody can tell what the user has looked at.
-        self.publish("main")
-        self.on_target(dict(unit, **{"else.txt": "e\n"}))
-        self.assertTrue(self.is_held())
-
-    def test_a_target_that_goes_on_while_the_user_is_asked(self):
-        """What it has changed is looked up once more below the lock, for the waivers that are there by then."""
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
-        repo, store = gitio.open_repo(self.repo), receipts.Store(REPO_ID)
-        place = review.Place(repo, store, config.load_user_config(), gitio.load_subject(repo, None))
-        tip = place.subject.data["target_tip"]
-        self.on_target({"other.txt": "o\n"})
-        place.subject = gitio.load_subject(repo, None)
-        place.situation = review.load_situation(repo, store, place.config, place.subject)
-        self.assertEqual((place.situation.target_moves, policy.missing_gates(place.situation)), ({}, ("unit",)), "nothing was waived yet")
-        store.append("waiver", dict(place.subject.data, target_tip=tip), {
-            "hold": "gates_missing", "finding_uids": [], "gate_ids": ["unit"], "gaps": None, "config_oid": place.situation.config_oid,
-            "reason": REASON, "confirmation": {"method": "tty", "at_ns": 1}})
-        self.assertEqual(place.learn(store.load()).target_moves, {tip: {"other.txt"}})
-        self.assertEqual(policy.missing_gates(place.situation), ())
-
     def test_what_cannot_be_waived_is_refused_before_anybody_is_asked(self):
-        for args in (("corrupt_receipt",), ("run_cap",), ("rework_cap",), ("risk_floor",), ("active_review_in_flight",), ("pre_disclosure_secret",), ("nonsense",), ("open_blocking",), ("gates_missing",),
-                     ("open_blocking", "--finding", "f-000000000000"), ("coverage_gap",), ("review_missing", "--gate", "unit"), ("gates_missing", "--gate", "unit")):
+        for args in (("corrupt_receipt",), ("run_cap",), ("rework_cap",), ("risk_floor",), ("active_review_in_flight",), ("pre_disclosure_secret",), ("nonsense",), ("open_blocking",),
+                     ("open_blocking", "--finding", "f-000000000000"), ("review_missing", "--finding", "f-000000000000"), ("coverage_gap",)):
             self.assertEqual(self.swarm(*WAIVE, *args).error, "usage", args)
         self.assertEqual(self.swarm("waive", "--hold", "review_missing", "--reason", "short").error, "usage")
         self.assertEqual(self.receipts().receipts, [])
@@ -470,35 +407,31 @@ class Commands(RepoCase):
         self.assertEqual(found["holds"], [], "a review whose blocking findings were waived counts as an approval")
 
     def test_waive_accepts_risk_high_on_routine_change(self):
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"slow": {"argv": ["true"], "required_for": "high"}}})})
         self.commit("doc", {"README.md": "# Updated\n"})
         self.confirmed("waive", "--risk", "high", "--hold", "second_family_missing", "--reason", REASON)
         waiver = self.receipts().of("waiver")[-1]["body"]
         self.assertEqual((waiver["hold"], waiver.get("declared_risk")), ("second_family_missing", "high"))
-        # Plain verify must still see risk=high and gates_missing (not silently drop back to routine!)
-        found = self.ok("verify", "--json", code=20).result()
-        self.assertEqual(found["risk"], "high")
-        self.assertIn("gates_missing", [h["code"] for h in found["holds"]])
+        # Plain verify must still see risk=high (not silently drop back to routine!), also for the next tree, which nobody has waived.
+        for holds in (["review_missing"], ["review_missing", "second_family_missing"]):
+            found = self.ok("verify", "--json", code=20).result()
+            self.assertEqual((found["risk"], [h["code"] for h in found["holds"]]), ("high", holds))
+            self.commit("more", {"README.md": "# Updated again\n"})
 
-    def test_a_broken_target(self):
-        self.assertIn("nothing is known against it", self.ok("main-broken", "status").out)
-        self.assertEqual(self.swarm("main-broken", "arm").error, "usage")
-        self.ok("main-broken", "arm", "--reason", REASON)
-        self.assertIn("refs/remotes/origin/main: armed (%s)" % REASON, self.ok("main-broken", "status").out)
-        self.assertIn("main_broken", self.ok("verify", code=20).out)
-        self.ok("main-broken", "clear", "--reason", REASON)
-        self.assertNotIn("main_broken", self.ok("verify", code=20).out)
+    THREE = ["review_missing", "second_family_missing", "architect_missing"]
+
+    def held_by_three(self):
+        """A change of high risk that nobody has looked at, and that the target wants a design for."""
+        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "require_architect_for": {"paths": ["src/**"]}})})
+        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
+        self.assertEqual([h["code"] for h in self.ok("verify", "--json", code=20).result()["holds"]], self.THREE)
+        return ["waive", *(word for hold in self.THREE for word in ("--hold", hold)), "--reason", REASON]
 
     def test_repeatable_hold_waives_multiple_under_single_confirmation(self):
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
-        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
-        self.confirmed("waive", "--hold", "review_missing", "--hold", "second_family_missing", "--hold", "gates_missing",
-                       "--gate", "unit", "--reason", REASON)
+        self.confirmed(*self.held_by_three())
         waivers = self.receipts().of("waiver")
-        self.assertEqual([w["body"]["hold"] for w in waivers], ["review_missing", "second_family_missing", "gates_missing"])
+        self.assertEqual([w["body"]["hold"] for w in waivers], self.THREE)
         self.assertEqual(len({w["body"]["confirmation"]["at_ns"] for w in waivers}), 1)
-        self.assertEqual(waivers[0]["body"]["gate_ids"], [])
-        self.assertEqual(waivers[2]["body"]["gate_ids"], ["unit"])
+        self.assertEqual([(w["body"]["gate_ids"], "config_oid" in w["body"]) for w in waivers], [([], False)] * 3, "the schema wants the first of these")
         self.ok("verify")
 
     def waived(self):
@@ -508,16 +441,13 @@ class Commands(RepoCase):
 
     def test_a_call_that_ended_halfway_can_be_made_again(self):
         """The disk is full after the second of three. Who asks again for the same gets the rest, and nothing twice."""
-        self.on_target({".cofleet.json": json.dumps({"schema_version": 1, "gates": {"unit": {"argv": ["true"]}}})})
-        self.commit("ci", {".github/workflows/ci.yml": "on: push\n"})
-        three = ["review_missing", "second_family_missing", "gates_missing"]
-        argv = ["waive", *(word for hold in three for word in ("--hold", hold)), "--gate", "unit", "--reason", REASON]
+        argv, three = self.held_by_three(), self.THREE
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.repo)
         write, err = receipts.Store._write, io.StringIO()
 
         def until_it_is_full(store, kind, subject, body, receipt_id):
-            if body["hold"] == "gates_missing":
+            if body["hold"] == "architect_missing":
                 raise SwarmError("state_unwritable", "cannot write the receipt (No space left on device)")
             return write(store, kind, subject, body, receipt_id)
 
@@ -528,7 +458,7 @@ class Commands(RepoCase):
         written = self.waived()
         self.assertEqual([hold for hold, _ in written], three[:2])
         self.assertEqual(receipt.split("\n"), [path for _, path in written])
-        for text in ("error[state_unwritable]", "No space left on device", "gates_missing is not waived", *(path for _, path in written)):
+        for text in ("error[state_unwritable]", "No space left on device", "architect_missing is not waived", *(path for _, path in written)):
             self.assertIn(text, err.getvalue())
 
         ran = self.confirmed(*argv)

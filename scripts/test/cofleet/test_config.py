@@ -110,13 +110,15 @@ class Files(TempCase):
         found = config.load_user_config()
         self.assertEqual(found["claude"], {"model": None, "effort": "xhigh", "max_budget_usd": None, "timeout_sec": 2700, "effort_chosen": False})
         self.assertEqual(found["codex"], {"enabled": True, "model": None, "effort": "xhigh", "timeout_sec": 2700, "effort_chosen": False})
-        self.assertEqual((found["host"], found["review"]["run_cap"], found["gate"]["max_concurrent"], found["host_aliases"]),
-                         ({"enabled": True, "family": "gemini"}, 16, 3, {}))
+        self.assertEqual((found["host"], found["review"]["run_cap"], found["host_aliases"]), ({"enabled": True, "family": "gemini"}, 16, {}))
         for nearly_none in ({"schema_version": 1}, {"schema_version": 1, "backends": {}}, {"schema_version": 1, "backends": {"claude": {}}}):
             self.put(os.path.join(self.config, "config.json"), json.dumps(nearly_none), 0o600)
             self.assertEqual(config.load_user_config(), found, nearly_none)
+
+    def test_what_an_older_file_says_of_gates_does_nothing_and_has_to_be_right(self):
+        found = config.load_user_config()
         self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": 4}}), 0o600)
-        self.assertEqual(config.load_user_config()["gate"]["max_concurrent"], 4)
+        self.assertEqual(config.load_user_config(), found)
         for bad in (0, -1, 33, "2", True):
             self.put(os.path.join(self.config, "config.json"), json.dumps({"schema_version": 1, "gate": {"max_concurrent": bad}}), 0o600)
             self.assertRaisesCode("config_invalid", config.load_user_config)
@@ -132,7 +134,7 @@ class Files(TempCase):
         self.put(os.path.join(self.config, "config.json"), json.dumps(OLD), 0o600)
         found = config.load_user_config()
         self.assertEqual((found["claude"]["max_budget_usd"], found["codex"]["timeout_sec"]), (7, 3000))
-        self.assertEqual(set(found), {"claude", "codex", "host", "review", "gate", "host_aliases"})
+        self.assertEqual(set(found), {"claude", "codex", "host", "review", "host_aliases"})
         for backend in ("claude", "codex"):
             self.assertFalse({"mode", "attended", "gateway_base_url", "cloud_provider", "trusted_repo_roots"} & set(found[backend]), backend)
         for claude in ({"mode": "api"}, {"mode": "signed-in", "attended": False}, {"mode": "cloud", "cloud_provider": "bedrock"}):
@@ -196,11 +198,10 @@ class Files(TempCase):
         self.assertRaisesCode("config_invalid", config._own_file, path)
 
     def test_what_the_target_declares(self):
-        self.assertEqual(config.load_repo_config(None), (None, {}, [], None))
-        found = config.load_repo_config(("oid", b'{"schema_version":1,"gates":{"unit":{"argv":["make","test"]}},"high_risk_paths":["db/**"]}'))
-        self.assertEqual(found, ("oid", {"unit": {"argv": ["make", "test"], "required_for": "all", "timeout_sec": 1800}}, ["db/**"], None))
-        found = config.load_repo_config(("oid", b'{"schema_version":1,"gates":{"unit":{"argv":["make","test"],"merged_argv":["make","merged"]}}}'))
-        self.assertEqual(found.gates["unit"]["merged_argv"], ["make", "merged"])
+        self.assertEqual(config.load_repo_config(None), ([], None))
+        for gates in (b'', b'"gates":{"unit":{"argv":["make","test"],"merged_argv":["make","merged"],"paths":["src/**"]}},'):
+            found = config.load_repo_config(("oid", b'{"schema_version":1,' + gates + b'"high_risk_paths":["db/**"]}'))
+            self.assertEqual(found, (["db/**"], None), "the gates of an older file do nothing")
         req = config.load_repo_config((
             "oid", b'{"schema_version":1,"require_architect_for":{"paths":["core/**"],"min_modules":3,"new_module":true}}',
         ))

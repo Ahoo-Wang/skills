@@ -928,7 +928,7 @@ def _prove_red(repo: gitio.Repo, contract: work_ops.Contract, order: ImplementOr
 
 
 def _tell_red(repo: gitio.Repo, contract: work_ops.Contract, order: ImplementOrder) -> None:
-    """Whether the red_test passes now. That is told and decides nothing: `gate` and `verify` do, for what is committed."""
+    """Whether the red_test passes now. That is told and decides nothing: CI says what is tested, and `verify` what was reviewed."""
     if contract.red_test:
         order.red_test["after"] = work_ops.run_red_test(contract.red_test, repo.root)[0]
         say("cofleet: red_test %s after the change" % (

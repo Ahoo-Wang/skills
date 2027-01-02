@@ -1,7 +1,7 @@
 # Are the findings settled, and is the change sound?
 
 An earlier review read this change blind. The code changed since, to settle findings or for another reason, such as a failed
-gate. You say for each finding whether it is settled, and whether the change as a whole is sound now: your approval may stand
+check. You say for each finding whether it is settled, and whether the change as a whole is sound now: your approval may stand
 for all of it, and not only for the rework. You wrote neither the change nor the findings. The current directory is a snapshot
 of the change as it is now, and all that you have:
 

@@ -165,27 +165,6 @@ class Change(RepoCase):
         self.commit("binary", {"a.bin": b"\0"})
         self.assertEqual(self.counted(), dict(whole, **{"a.bin": ("A", 0, 0, True)}))
 
-    def test_what_a_branch_changed_while_it_went_on(self):
-        start, own = self.git("rev-parse", "main"), self.git("rev-parse", "feat/x")
-        self.on_target({"other.txt": "o\n", "docs/a.md": None})
-        first = self.git("rev-parse", "origin/main")
-        self.on_target({"other.txt": None, "src/app.py": "def one():\n    return 4\n"})
-        second = self.git("rev-parse", "origin/main")
-        self.assertEqual(gitio.advanced(self.repo, start, first), {"other.txt", "docs/a.md"})
-        self.assertEqual(gitio.advanced(self.repo, start, second), {"docs/a.md", "src/app.py"}, "the two states count, and not the way between them")
-        self.assertEqual(gitio.advanced(self.repo, first, second), {"other.txt", "src/app.py"})
-        nothing = gitio.advanced(self.repo, first, first)
-        self.assertEqual((nothing, type(nothing)), (frozenset(), frozenset), "that nothing has changed is known, unlike None")
-        self.git("checkout", "-q", "--detach", start)
-        self.git("mv", "README.md", "ABOUT.md")
-        self.assertEqual(gitio.advanced(self.repo, start, self.commit("rename")), {"README.md", "ABOUT.md"}, "a rename is of interest under both names")
-        gone = "0" * 39 + "1"
-        for name, old, new in (("a target that was set back", second, first), ("one that was rewritten", first, own),
-                               ("an old tip that is gone", gone, second), ("a new one that is not here", first, gone)):
-            self.assertIsNone(gitio.advanced(self.repo, old, new), name)
-        with mock.patch.object(gitio, "differing", lambda *_: None):
-            self.assertIsNone(gitio.advanced(self.repo, first, second), "an ancestor whose files nobody can read")
-
     def test_an_attribute_does_not_make_a_text_of_what_is_binary(self):
         """Nor the other way round: what git itself takes for binary stays so, as it has no lines to count."""
         files = {".gitattributes": "*.png diff\n*.py -diff\n", "a.png": b"a\0b\n", "b.png": b"a\n" * 4001 + b"\0", "src/c.py": "c = 1\n"}
@@ -200,25 +179,6 @@ class Change(RepoCase):
         self.publish()
         self.commit("gone", {"a.png": None})
         self.assertEqual(self.counted()["a.png"], ("D", 0, 0, True))
-
-    def test_what_a_merge_differs_in(self):
-        repo, start, head = gitio.open_repo(self.repo), self.git("rev-parse", "main"), self.git("rev-parse", "HEAD")
-        self.on_target({"other.txt": "o\n"})
-        first = self.git("rev-parse", "origin/main")
-        self.on_target({"docs/a.md": "b\n"})
-        second = self.git("rev-parse", "origin/main")
-        then, other = self.git("merge-tree", "--write-tree", first, head), self.git("rev-parse", "HEAD^{tree}")
-        own, gone = {"src/app.py", "new.txt", "README.md"}, "0" * 39 + "1"
-        self.assertEqual(gitio.merge_diffs(repo, second, head, {second, start, gone}, {(first, head, then), (first, head, other), (gone, head, then)}), {
-            second: own, start: own | {"other.txt", "docs/a.md"}, then: {"docs/a.md"}}, "a tree that this merge does not come to is left out")
-        self.assertEqual(gitio.merge_diffs(repo, gone, head, {start}, {(first, head, then)}), {}, "nobody can tell what the merge is")
-        # An earlier commit's merge can be recreated against a newer HEAD too.
-        self.commit("unrelated", {"docs/note.md": "n\n"})
-        head2 = self.git("rev-parse", "HEAD")
-        self.assertEqual(gitio.merge_diffs(repo, second, head2, {second, start}, {(first, head, then)})[then], {"docs/a.md", "docs/note.md"})
-        self.git("reset", "--hard", "-q", head)
-        self.on_target({"src/app.py": "def one():\n    return 3\n"})
-        self.assertEqual(gitio.merge_diffs(repo, self.git("rev-parse", "origin/main"), head, {start}, {(first, head, then)}), {}, "a conflict")
 
     def test_no_patch_id_stands_for_a_diff_with_a_nul(self):
         self.commit("nul", {".gitattributes": "*.dat diff\n", "a.dat": b"a\0b\n"})

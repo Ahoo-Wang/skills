@@ -9,9 +9,9 @@
 |---|---|---|
 | First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After one a delta run [is enough](#when-a-delta-run-is-enough) |
 | Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after one by Codex its delta run [is enough](#when-a-delta-run-is-enough) |
-| Gates | the target branch declares them in `.cofleet.json` (`repo`) | every declared gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree, or once the target has moved, on the merge with it. A gate with `paths` keeps a pass from an earlier commit or merge while nothing in these differs (`gate_carried: …`), but not while the target is marked as broken. Auto-discovered (`auto`) gates are advisory only |
 
-Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
+Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target. Neither says that anything
+was tested: that is for the required checks of the target branch.
 
 ### Who wrote it, and who may approve it
 
@@ -55,13 +55,12 @@ then: one of Codex and one of the critic of the host, and not both of families t
    commit.
 4. Now, on the new tree and side by side: one `--delta` run by each CLI family that has [looked blindly](#when-a-delta-run-is-enough),
    among them the one that [may close the findings](#findings-that-stay-open), or a fresh blind review by the critic of the host.
-5. Run `gate`, which takes every gate that is missing.
+5. Run the build and the tests of the repository on that tree yourself. No receipt says that you did, so tell the user what you ran.
 6. `verify`. Its `next_actions` name whoever is missing, with the `mode` of the run.
 
-All of this goes with `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive` and `main-broken`, using
-Claude Code as the first reviewer and either Antigravity's blind critic or optional `--backend codex` (`openai` family,
-`read_boundary: machine`) as the second family. Once `verify` exits 0, deliver the branch with `ship` (see the `ship-pr`
-skill).
+All of this goes with `doctor`, `review`, `architect`, `implement`, `verify` and `waive`, using Claude Code as the first
+reviewer and either Antigravity's blind critic or optional `--backend codex` (`openai` family, `read_boundary: machine`) as
+the second family. Once `verify` exits 0, deliver the branch with `ship` (see the `ship-pr` skill).
 
 Before the CLI spends anything, it looks whether a second approval is possible at all. When the settings switch both the host
 (or set it to the family `claude`) and Codex off (and no second-family vote or waiver exists yet), it exits 22 with
@@ -88,7 +87,7 @@ however many rounds: it still reads every patch whole. All of this has to hold:
 `verify` then notes `first_vote: delta run …, after the blind review …` or `second_vote: …`, and `ship` records the receipts. A
 blind approval of the same tree counts ahead of a delta run.
 
-`review --delta` also runs when nothing was ever found, as after a fix for a gate alone, while it can still give a vote that is
+`review --delta` also runs when nothing was ever found, as after a fix for a failed check alone, while it can still give a vote that is
 missing. Without that, and with nothing open, it is refused (`nothing_to_recheck`). One that left a gap or was refused by the
 model is no vote, and a blind one is next; one that timed out may be repeated. `next_actions` names the right `mode`.
 
@@ -222,10 +221,8 @@ the server, with branch protection and required checks.
 - Without a terminal and outside of Antigravity nobody can be asked. The call ends with `confirmation_required`, and prints the
   command for the user.
 - `risk_floor` takes the floor away for this one tree. The next commit has it again.
-- A waiver of `gates_missing` is for the target and the gates as they are now. It survives
-  target-branch movement only when `merge_base` and the gates (`config_oid`: `.cofleet.json`, or what was found) are unchanged and
-  the new target commits touch none of this change's files; overlapping drift, rewritten history, or a gate-config change ends
-  it. (Where no gate matches on high risk, `verify` notes `no_base_gates` and does not hold; legacy `'*'` waivers still cover no named gate.)
+- A `--risk high` that was said with a waiver stays with the work, also when that waiver was for something that an older version
+  held and this one does not.
 - A waiver of `coverage_gap` is for the gaps of the approvals that are there, and its receipt names each gap with the id of its
   approval. When another approval counts later, as after the risk has risen, its gaps hold, also the same ones. The call names these
   approvals, `waive --hold coverage_gap --review r-ID` with one `--review` for each that `verify` lists: the hook asks before

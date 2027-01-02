@@ -19,7 +19,7 @@ for shipping. Only [`--mode align`](#stage-a-settle-the-boundaries-with-opus) is
 `gpt-6.3-astra` at `xhigh` reviews where `next_actions` names it: as the second family on `high` risk, or as the lone vote for
 Claude's code. The host (Gemini) routes by complexity: it edits by itself what is a deterministic change of up to 10 lines in one
 file, a document or a pure test, hands on everything else, and runs all that has to be run: the failing test before the fix,
-builds, gates, and the delivery.
+builds, tests, and the delivery.
 
 ## The command
 
@@ -137,8 +137,8 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode upfront --pro
      commands. All operations are validated atomically against the contract before any file mutates.
    - `red_test` is optional: one command and its arguments, without a shell, that fails as long as the change is missing.
      `implement` runs it first from the root of the worktree, and stops with `usage` before anything is spent when it passes
-     already. When Claude is done it is run once more, and the output says whether it `passes` now. That is a report and no
-     gate, and exit 0 does not depend on it. With `--continue-run`, or when `--recover-crashed` takes over from a run, the
+     already. When Claude is done it is run once more, and the output says whether it `passes` now. That is a report and
+     holds nothing, and exit 0 does not depend on it. With `--continue-run`, or when `--recover-crashed` takes over from a run, the
      change may be half made already, so it runs only afterwards.
 5. **Red-Before-Fix and consumer sweep.** Have `task.md` name the broken or new invariant, write the failing test for the
    class of input (not only the reported case) so it proves the bug or new contract first, see it fail for the right reason,
@@ -184,11 +184,10 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py implement --contract contract.
    - **Runs of an older version are not continued:** `--continue-run` takes only a run with the same contract and the same
      confinement flags. For the receipt of an older, unconfined run it is exit 64 (`usage`) in every worktree, also once the
      record is deleted. Begin anew without `--continue-run`; the edits of that run are still in its worktree.
-7. **Commit, run the gates, and hand off.** Commit cleanly on your branch, because a gate counts only for what is
-   committed. Then run `cofleet.py gate`: it runs every declared gate that is still missing, and takes the merge by itself
-   once the target has moved. Continue with [cross-review](../cross-review/SKILL.md). What `implement` wrote counts there as
-   written by `claude`, also when `--author` does not say so: a `routine` change needs the blind approval of another family,
-   such as `review --backend codex`.
+7. **Commit, test, and hand off.** Commit cleanly on your branch, then run the build and the tests of the repository on that
+   commit yourself. The CLI runs none of them, and only the required checks of the CI say whether the merge passes. Continue with
+   [cross-review](../cross-review/SKILL.md). What `implement` wrote counts there as written by `claude`, also when `--author`
+   does not say so: a `routine` change needs the blind approval of another family, such as `review --backend codex`.
 
 ## Rework redesign (`--mode rework`)
 
