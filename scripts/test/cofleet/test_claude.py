@@ -293,7 +293,7 @@ class Outside(Stream):
 
 
 class Spilled(Stream):
-    """A result that was too long for the model lies in a file of Claude Code. The session may open its own with Read, and nothing else."""
+    """A result that was too long for the model lies in a file of Claude Code. The session may open its own with Read or Grep, and nothing else."""
 
     def setUp(self):
         super().setUp()
@@ -481,10 +481,12 @@ class Spilled(Stream):
         self.assertEqual(self.look(foreign, before=[self.announced(foreign)]), ["isolation_violation"], "of another project it opens nothing")
         for place in ("cfg/settings.json", "cfg/projects2/x.txt", "projects/x.txt", "files/a\0b", "files/\ud800"):
             self.assertEqual(self.look(place), [], repr(place))
+        self.assertEqual(self.look(own, "Grep", "path"), [], "own spilled file may be grepped")
+        self.assertEqual(self.look(foreign, "Grep", "path"), ["isolation_violation"], "foreign spilled file may not be grepped")
         for file in (own, foreign):
             folder = os.path.dirname(file)
             below = os.path.relpath(folder, self.view)
-            for tool, key, place in (("Grep", "path", file), ("Grep", "path", folder), ("Grep", "path", below), ("Grep", "glob", below + "/*.txt"),
+            for tool, key, place in (("Grep", "path", folder), ("Grep", "path", below), ("Grep", "glob", below + "/*.txt"),
                                      ("Glob", "path", folder), ("Glob", "path", self.projects), ("Glob", "pattern", below + "/*"),
                                      ("Glob", "pattern", "cfg/projects/**"), ("Glob", "pattern", "cfg/pro\\jects/*/s/tool-results/*")):
                 self.assertEqual(self.look(place, tool, key), ["isolation_violation"], (tool, key, place))
@@ -757,10 +759,14 @@ class Spilled(Stream):
     def test_no_other_tool_may_look_there(self):
         for file, before in ((self.place, ()), (self.place, (self.announced(self.place),)), (self.laid(), (self.announced(self.laid()),))):
             folder = os.path.dirname(file)
-            for name, key, place in (("Grep", "path", file), ("Grep", "path", folder), ("Grep", "glob", file),
+            self.assertEqual(self.look(file, "Grep", "path", before), [], (file, len(before)))
+            self.assertIsNone(claude._stray("Grep", {"path": file, "pattern": "x", "glob": "*.txt"}, self.view, "s", {file}, any_session=True))
+            self.assertEqual(claude._stray("Grep", {"path": file, "pattern": "x", "glob": "../*.txt"}, self.view, "s", {file}, any_session=True), file)
+            for name, key, place in (("Grep", "path", folder), ("Grep", "glob", file),
                                      ("Glob", "path", folder), ("Glob", "path", file), ("Glob", "pattern", folder + "/*"),
                                      ("Edit", "file_path", file), ("Write", "file_path", file)):
                 self.assertEqual(self.look(place, name, key, before), ["isolation_violation"], (name, key, file, len(before)))
+        self.assertEqual(self.look(self.laid(), "Grep", "path"), ["isolation_violation"], "unannounced ephemeral spill may not be grepped")
 
 
 class Answers(Stream):

@@ -68,7 +68,8 @@ same. A file without a line has to be opened too. That a file became executable,
 patch, so there the patch has to be read.
 
 A result that is too long Claude Code puts into a file of that session, below `tool-results/` in its own directory. The
-reviewer may open this one with `Read`. With `Grep` or `Glob`, or in another session, it is a look outside of the snapshot.
+reviewer may open that exact file with `Read` or `Grep` (without an escaping `glob`). With `Glob`, on a directory, or in
+another session, it is a look outside of the snapshot.
 
 ## Optional Codex backend (`--backend codex`, review-only)
 

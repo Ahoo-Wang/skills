@@ -194,5 +194,12 @@
     "change": "owner",
     "why": "Simplify cross-review vote eligibility to independent blind review once per change per required family followed by clean CLI --delta votes (design a-feacb0959935b231): keep delta strictness unchanged, filter merged sub-lanes out of blind anchors, void anchors only on redesign_required or a moved merge_base, and allow CLI --delta with no prior findings (for example after a gate-only fix) via shared awaits_delta eligibility. Rules removed on purpose: the 10-line and 400-line delta vote limits, the second-round delta vote cap, the binary-file delta vote limit, disqualifying a blind anchor for a first-review gap, and refusing --delta when nothing is open and a family awaits its delta vote.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/95"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "9deef6dbe43b",
+    "change": "owner",
+    "why": "Allow Grep (without an escaping glob) alongside Read on the active Claude session's own spilled tool-results/toolu_* file in cross-review prompts (review.md, delta.md, dispute.md) and references/backends.md, matching the unified _own_place isolation invariant while keeping Glob, directory searches, escaping globs, and cross-session/cross-project paths blocked. Rule replaced on purpose: forbidding Grep on a session's own spilled tool-results file.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/96"
   }
 ]

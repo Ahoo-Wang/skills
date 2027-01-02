@@ -219,10 +219,10 @@ def _leads_out(pattern: str, place: str, root: str) -> bool:
 
 
 def _own_place(name: str, place: str, pattern: str, root: str, session_id: str | None, announced, any_session: bool) -> bool:
-    if name == "Read" and _own_output(place, session_id, root, announced, any_session=any_session):
-        return True
-    return (not any_session and name in ("Read", "Grep") and not (pattern and ESCAPING.search(pattern.replace("\\", "")))
-            and _own_output(place, session_id, root, any_session=False, transcript=True))
+    if name not in ("Read", "Grep") or (pattern and ESCAPING.search(pattern.replace("\\", ""))):
+        return False
+    return (_own_output(place, session_id, root, announced, any_session=any_session)
+            or (not any_session and _own_output(place, session_id, root, any_session=False, transcript=True)))
 
 
 def _stray(name: str, given: dict, root: str, session_id: str | None = None, announced=frozenset(), *, any_session: bool = True) -> str | None:
