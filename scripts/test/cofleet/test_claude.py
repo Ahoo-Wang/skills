@@ -8,7 +8,7 @@ from unittest import mock
 
 from _support import TempCase, environment, finding, report
 
-from cofleet import config, proc, schema
+from cofleet import backends, config, proc, schema
 from cofleet.backends import RunRequest, ViewChange, ViewIndex, claude
 from cofleet.backends.claude import ClaudeBackend, is_same_model, merge, normalize
 
@@ -804,9 +804,18 @@ class Answers(Stream):
         self.events = []
         self.assertEqual(self.codes(), ["no_result"])
 
-    def test_the_report_of_another_snapshot_keeps_its_findings(self):
-        self.assertEqual(self.judged(report("changes_requested", [finding()], token="1" * 32)), ["token_mismatch"])
-        self.assertEqual(self.result().report["findings"][0]["id"], "F1")
+    def test_the_stamped_token_is_that_of_the_snapshot(self):
+        base_rep = {k: v for k, v in report("changes_requested", [finding()]).items() if k != "view_token"}
+        for extra in ({}, {"view_token": "1" * 32}, {"view_token": "wrong"}, {"view_token": 7}):
+            self.assertEqual(self.judged(dict(base_rep, **extra)), [], extra)
+            self.assertEqual(self.result().report["view_token"], TOKEN, extra)
+            self.assertEqual(self.result().report["findings"][0]["id"], "F1", extra)
+        full = schema.load("report.schema.json")
+        form = backends.report_form(full)
+        self.assertNotIn("view_token", form["properties"])
+        self.assertNotIn("view_token", form["required"])
+        self.assertIn("view_token", full["properties"])
+        self.assertIn("view_token", full["required"])
 
     def test_a_session_that_could_do_more(self):
         self.assertEqual(self.judged(start={"tools": ["Read", "Bash"]}), ["isolation_violation"])
@@ -1009,6 +1018,16 @@ class Launch(TempCase):
                 "--permission-prompts", "none"])
             self.assertEqual(json.loads(form)["additionalProperties"], False)
             self.assertEqual((spec.cwd, spec.stdin), ("/view", b"the prompt"))
+
+    def test_the_form_asks_for_everything_but_the_token(self):
+        """The CLI knows which snapshot it is. The form is a copy: the loaded schema judges the report once the token is in."""
+        _, spec = self.spec()
+        form, full = json.loads(spec.argv[spec.argv.index("--json-schema") + 1]), schema.load("report.schema.json")
+        self.assertEqual(set(full) - set(form), {"$schema"})
+        self.assertEqual(set(full["properties"]) - set(form["properties"]), {"view_token"})
+        self.assertEqual(sorted(form["required"]), sorted(form["properties"]))
+        self.assertEqual(sorted(full["required"]), sorted(full["properties"]))
+        self.assertIn("view_token", full["required"])
 
     def test_what_was_asked_for(self):
         _, spec = self.spec(model="opus", effort="high", max_usd=2.5)

@@ -85,7 +85,7 @@ def report(index):
         with open("prior.json", encoding="utf-8") as handle:
             said = [{"uid": one["uid"], "status": SAID.get("settled", "fixed"), "rationale": "The code sees to it in line 1."} for one in json.load(handle)]
     return {
-        "view_token": SAID.get("token", index["view_token"]), "verdict": verdict, "summary": SAID.get("summary", "looked at it"),
+        **({"view_token": SAID["token"]} if "token" in SAID else {}), "verdict": verdict, "summary": SAID.get("summary", "looked at it"),
         "reviewed_files": [change["path"] for change in index["changed"]], "findings": SAID.get("findings", []),
         "prior_dispositions": said, "checked_sound": [], "not_checked": SAID.get("not_checked", []),
     }

@@ -592,7 +592,7 @@ class CodexAppServerBackend:
         return _verified_thread_id(session.call(3, "thread/start", params, interrupted))
 
     def _run_turn(self, session: _RpcSession, request: RunRequest, thread_id: str, interrupted) -> None:
-        form = {key: value for key, value in request.report_schema.items() if key != "$schema"}
+        form = backends.report_form(request.report_schema)
         params = {"threadId": thread_id, "input": [{"type": "text", "text": request.prompt}], "outputSchema": form}
         params.update({k: v for k, v in (("model", request.model), ("effort", request.effort)) if v})
         turn_resp = session.call(4, "turn/start", params, interrupted)
@@ -657,6 +657,7 @@ class CodexAppServerBackend:
         decoded: list = []
         if report is not None:
             _collect_strings(report, decoded)
+            report["view_token"] = view.token  # only now: the scan has to see what Codex itself put there
         scan_inputs = [("codex-output.json", text.encode("utf-8", "replace"))]
         if decoded:
             scan_inputs.append(("codex-decoded.txt", "\n".join(decoded).encode("utf-8", "replace")))
@@ -672,11 +673,9 @@ class CodexAppServerBackend:
             out.problems.append(("schema_invalid", "; ".join(wrong[:5])))
             return
         out.report = report
-        self._compare(view, request, out)
+        self._compare(request, out)
 
-    def _compare(self, view: ViewIndex, request: RunRequest, out: ReadResult) -> None:
-        if out.report["view_token"] != view.token:
-            out.problems.append(("token_mismatch", "the report is not about this snapshot"))
+    def _compare(self, request: RunRequest, out: ReadResult) -> None:
         if out.model is None:
             out.problems.append(("model_unconfirmed", "codex did not report an observed model"))
         elif request.model and request.model.strip() != out.model.strip():

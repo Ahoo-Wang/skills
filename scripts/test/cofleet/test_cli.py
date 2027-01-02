@@ -199,12 +199,16 @@ class Review(RepoCase):
             self.assertEqual(json.load(handle)["body"], self.last())
         self.assertIn("open_blocking", self.ok("verify", code=20).out)
 
-    def test_what_was_found_in_another_snapshot_holds_nothing(self):
+    def test_a_stamped_token_keeps_what_was_found(self):
+        """Nobody asks the reviewer which snapshot it had, and one that says so all the same, and wrongly, loses nothing by it."""
         self.trust()
-        self.fake_claude(token="1" * 32, verdict="changes_requested", findings=[finding(file="src/app.py")])
-        self.assertEqual(self.ok(*REVIEW, code=70).error, "token_mismatch")
-        self.assertEqual((self.last()["report"]["findings"][0]["id"], self.last()["finding_index"]), ("F1", []))
-        self.assertNotIn("open_blocking", self.ok("verify", code=20).out)
+        for made_up in ({}, {"token": "1" * 32}):
+            self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")], **made_up)
+            self.assertEqual(self.ok(*REVIEW, code=10).done["outcome"], "changes_requested", made_up)
+            body, started = self.last(), self.receipts().of("started")[-1]["body"]
+            self.assertEqual([(entry["id"], entry["blocking"]) for entry in body["finding_index"]], [("F1", True)], made_up)
+            self.assertEqual(base.sha256(body["report"]["view_token"].encode("ascii")), started["view_token_sha256"], made_up)
+            self.assertRegex(self.ok("verify", code=20).out, r"\nhold:   open_blocking: [^\n]*%s " % body["finding_index"][0]["uid"])
 
     def test_the_risk_that_counts_is_that_at_the_admission(self):
         """Between the first look and the lock another run says that the change is of high risk."""
@@ -347,7 +351,6 @@ class Review(RepoCase):
     def test_how_a_backend_can_fail(self):
         self.trust(review={"run_cap": 50})
         for scenario, code, error, outcome in (
-            ({"token": "1" * 32}, 70, "token_mismatch", "invalid"),
             ({"result": {"is_error": True, "result": "usage limit reached"}, "exit": 1}, 69, "rate_limited", "backend_failed"),
             ({"exit": 3, "stderr_bytes": 200000}, 69, "api_error", "backend_failed"),
             ({"model": "claude-haiku-5-5"}, 70, "model_mismatch", "invalid"),
