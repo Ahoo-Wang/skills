@@ -64,8 +64,8 @@ Assign **one worker per PR end-to-end** (branch, worktree, design/implement, tes
 ```text
 Lane: <PR/task> | Base: <base-ref> | Own: <allowed_paths> | Forbidden: <hotspots>
 CLI:  python3 -B -I /abs/path/to/cofleet/cli/cofleet.py
-Loop: Pass `--base <base-ref>` on every call of `verify --json` (`next_actions`), `review`, `ship`. Run targeted tests while mending; run the repo's build and full tests on the final commit yourself: `verify` exit 0 means reviewed, not tested.
-Escalate: @coordinator for `blind-critic`, `waive`, `ship` slot, Round 2 check-in, or blockers (switch `--base` only when coordinator confirms parent merged).
+Loop: Pass `--base <base-ref>` on every call of `verify --json` (`next_actions`), `review`, `ship`. Advance through R2/R3 autonomously (dispute wrong findings, run `architect --mode rework` on stop conditions, or patch). Run targeted tests while mending; run the repo's build and full tests on the final commit yourself: `verify` exit 0 means reviewed, not tested.
+Escalate: @coordinator for `blind-critic`, `waive`, `ship` slot, or unresolvable blockers (switch `--base` only when coordinator confirms parent merged).
 Rules: Never `git stash`, never run `waive` yourself, commit WIP on your branch, freeze worktree during `implement` and test runs.
 Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
 ```
@@ -138,11 +138,9 @@ Done: PR `merged` (park at `shipped` until merged; handle red CI/rebases).
   a waiver, dispute, or commit for one alone). Dispute wrong or out-of-scope `open_blocking` findings on the same tree
   (`review --author <family> --delta --dispute --attach rebuttal.md`; [rules](../cross-review/SKILL.md#when-a-finding-is-wrong)).
   Growing fixes from Round 2 on (`> 100` net prod lines or new parser/option table) get `redesign_required` — switch to
-  `architect --mode rework` ([rules](../cross-review/SKILL.md#when-mending-does-not-end)).
-- **Round 2 goes to `@coordinator` before Round 3:** on a second blocking tree, post findings and patch summaries to
-  `@coordinator` and wait for the first answer that fits: a dispute (if wrong/out of scope), `architect --mode rework` (if
-  real and `stop_the_line` or another [stop condition](../architect-implement/SKILL.md#rework-redesign---mode-rework) fired),
-  or one more patch only when none applies (even if `next_actions` still names `fix_findings`).
+  `architect --mode rework` ([rules](../cross-review/SKILL.md#when-mending-does-not-end)). Workers advance through R2/R3
+  autonomously (disputing wrong findings, switching to `architect --mode rework` on stop conditions, or patching) without
+  waiting on `@coordinator`.
 - **Waivers route through `@coordinator`:** because fresh `/swarm` workers load no plugins (and thus no confirmation hook),
   lanes escalate holds to `@coordinator` with `<head_sha>` (and `--base <ref>` if set); the coordinator verifies that
   worktree and runs one combined `cofleet.py waive -C /abs/worktree --expect-head <sha> --hold ...` (plus `--base <ref>` if
@@ -177,7 +175,7 @@ start two writers in one worktree.
 | Quiet worker | `working` while `dashboard --json` `live.runs` is active or `[run]` lease holds. |
 | Finished worker | Parked at `shipped`; `kill` only after `merged`. |
 | Shipping | Serial per target base via `cofleet.py ship`. |
-| Low quota | At `>= 80%` used in any window, or when remaining quota fits only one lane: let active runs finish, drive one lane to `shipped` (nearest first), park the rest committed, and ask before switching models. |
+| Low quota | At `>= 80%` used in any window, or when remaining quota fits only one lane: let active runs finish, drive one lane to `shipped` (nearest first), park the rest committed, and switch models autonomously without prompting the user. |
 
 ## When this skill is wrong
 

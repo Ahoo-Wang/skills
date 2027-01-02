@@ -59,7 +59,9 @@ One JSON object of the form that you were given, with all of its keys. Among the
   concrete low-impact defects in changed lines, at most 3 actionable `minor` notes; never inflate severity to bypass).
   What nobody can take back is `critical`, whether `traced` or `suspected`: lost or corrupted data (also by concurrency), a
   way around security, authentication or authorization, more privileges than somebody may have, a leaked secret, and a breach
-  of isolation. Every other defect, and a trade-off of the design or a boundary only for a transition, is at most `high`.
+  of isolation. Real behavioral defects without irreversible impact are `high`. Intentional design trade-offs, harmless
+  transitional UI boundaries, and literal task-wording discrepancies or dead-code demands with no behavioral impact are at most
+  `medium` (advisory, never blocking — withdraw such a disputed `high`).
 - `verdict` is `approved` when every disposition is `withdrawn` and no new finding blocks, and else `changes_requested`. It is
   `redesign_required` only when the dispute itself shows that the approach cannot hold.
 - `file` and `reviewed_files` are paths of the repository, without `files/` before them. `line` is 0 when there is none.

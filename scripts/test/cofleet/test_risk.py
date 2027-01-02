@@ -163,9 +163,11 @@ class ThisRepository(unittest.TestCase):
     def test_its_tests_are_routine_and_its_scripts_are_not(self):
         with open(os.path.join(ROOT, ".cofleet.json"), encoding="utf-8") as handle:
             globs = json.load(handle)["high_risk_paths"]
-        for path in ("scripts/test/cofleet.test.mjs", "scripts/test/cofleet/test_policy.py", "scripts/test/cofleet/_support.py", "scripts/test/lib/repo.mjs"):
+        for path in ("scripts/test/cofleet.test.mjs", "scripts/test/cofleet/test_policy.py", "scripts/test/cofleet/_support.py", "scripts/test/lib/repo.mjs",
+                     "plugins/cofleet/cli/ui/dashboard.html", "plugins/cofleet/README.md"):
             self.assertEqual(diff_risk_floor([change(path)], globs), ("routine", []), path)
-        for path in ("scripts/skills.mjs", "scripts/lib/check.mjs", "scripts/AGENTS.md", "scripts/CLAUDE.md", "AGENTS.md", "plugins/cofleet/README.md"):
+        for path in ("scripts/skills.mjs", "scripts/lib/check.mjs", "scripts/AGENTS.md", "scripts/CLAUDE.md", "AGENTS.md",
+                     "plugins/cofleet/cli/cofleet/policy.py", "plugins/cofleet/cli/cofleet/ship.py"):
             self.assertEqual(diff_risk_floor([change(path)], globs), ("high", ["repo_rule: " + path]), path)
 
 

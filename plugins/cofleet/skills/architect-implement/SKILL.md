@@ -245,12 +245,16 @@ python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode converge --pr
 
 ## When to ask the user
 
-The reviewers, the designs and you settle between you what is right or wrong in the code. Ask the user only when
+Technical one-way doors (`critical` defects, test/CI failures, merge conflicts) and internal engineering choices (how to build
+the same thing, low-quota model fallback, round progression) close autonomously to zero blockers and green forge CI without
+prompting the user as a rubber stamp or referee. Escalate to the user **only** for the four value and accountability one-way
+doors:
 
-- a dispute has ended without agreement on a finding that blocks, or both redesigns are used up;
-- a design is still disputed [after three rounds](#at-most-three-rounds-for-one-design): then the raw arguments stand below the screen;
-- it is a choice of what the product does, of a goal, a public contract, a cost or a date;
-- a redline of the repository or of security cannot be kept.
+- a choice of what the product does, user-visible behavior, a goal, or a public contract;
+- non-commensurable value, cost, or schedule trade-offs;
+- external irreversible release, or explicitly accepting an uneliminated real risk (`waive`) when a redline cannot be kept;
+- true impasse after exhausting automation (`critical` dispute impasse, both `rework` redesigns used up, or a design still
+  disputed [after three rounds](#at-most-three-rounds-for-one-design), where the raw arguments stand below the screen).
 
 Ask once, on one screen, in the language of the user, and go on with everything that does not depend on it:
 

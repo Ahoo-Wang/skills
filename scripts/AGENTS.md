@@ -104,8 +104,13 @@ deleted rule or the receipts proving what breaks without it.
    family, which stands for every later tree; one that wrote a part counts there
    only when no other can be reached, noted as `independence: session_only`.
    Each vote is waived by itself. Risk follows what nobody can take back
-   (`risk.py`: CI, build, locks, infrastructure, hooks, schemas, migrations,
-   security), and never the size of a change. When Claude refused the tree
+   (`risk.py` and each repository's `.cofleet.json` `high_risk_paths`: CI,
+   build, locks, infrastructure, hooks, schemas, migrations, persistence,
+   security, and normative/shipping scripts — excluding read-only UI and
+   non-normative docs), and never
+   the size of a change. Remote branch protection Required Checks hold the test
+   redline and unlock zero-click `ship --auto-merge` on green CI. When Claude
+   refused the tree
    (`refused_by_model`, which uses up no `run_cap`), a whole blind review by
    Codex and one by the host, at least one of them no author and never a delta,
    stand for both votes, noted as `claude_refused_degraded`.
@@ -182,13 +187,21 @@ deleted rule or the receipts proving what breaks without it.
    another family's audit, which is no review finding (a `critical` one of those
    is never outvoted): the owner is shown every such rejection with its counterproof from
    the source, the family that raised it may reopen it once with new code
-   evidence, and the host never overrules. **Ask the user only when**
-   (`target v2`; live CLI still requires confirmation for waivers such as
-   `rework_cap`, and live skills also ask the user to choose an `architect`
-   design, agree to what `.cofleet.json` declares, and approve low-quota model
-   switches) the 3-model team still disagrees after examining evidence, when
-   product/goal/contract trade-offs require owner judgment, or when an
-   irreversible redline cannot be auto-fixed.
+   evidence, and the host never overrules.
+   **Human vs. Agent Responsibility Split:** technical one-way doors (`critical`
+   defects, test/CI failures, merge conflicts) and internal engineering choices
+   (implementation design options, low-quota model fallback, round progression)
+   close autonomously to zero blockers and green forge CI without prompting the
+   user as a rubber stamp or referee; Opus is engineering DRI with final
+   arbitration on `high` findings, Codex is a single-pass R1 blind red-team
+   hunter, and the host routes, verifies empirically, and ships. Escalate to the
+   owner once on one `DECISION` screen (or a single risk-endorsement `waive`)
+   **only** for the four value and accountability one-way doors: (1) changing a
+   product goal, user-visible behavior, or public contract; (2) non-commensurable
+   value, cost, or schedule trade-offs; (3) external irreversible release or
+   explicitly accepting an uneliminated real risk (`waive`); or (4) true impasse
+   after exhausting automation (a `critical` dispute impasse, two exhausted
+   `rework` cycles, or an unresolved design after three rounds).
 4. **Stateless Coordinator & vertical one-lane-per-PR `/swarm` factory:** The
    Coordinator never does heavy inline work; for `>= 2` parallel lanes, upfront
    Opus `architect` produces the frozen lane/hotspot split table (a rule of the
@@ -236,6 +249,12 @@ deleted rule or the receipts proving what breaks without it.
    them with a known first-push result for each, and then goes by a drop of more
    than 5 points in the first-push green rate; it refuses versions of which one
    begins with the other, and changes no version.
+   **Discipline of Restraint:** hold a 10-PR freeze after structural changes to
+   CoFleet, evaluate every 10 merged PRs via `retro --global` against the five
+   North Star metrics (`first_push_green_rate >= 85%` freeze floor toward the
+   `>= 95%` long-term target, `escaped_defect = 0`,
+   `waivers_per_merged_pr -> 0`, throughput, per-PR cost), and tighten rules
+   only for defects proven at least twice in immutable receipts.
 
 **It must withstand** model refusals, quota exhaustion, or outages (a missing
 reviewer has not agreed); wrong reviewers; prompt injection in repo text;
