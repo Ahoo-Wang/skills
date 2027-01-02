@@ -78,33 +78,27 @@ class _WorkLog(proc.Log):
             say("cofleet: %s still running (%d KB of events)" % (self.label, self.size // 1024))
 
 
-def _has_git_component(rel: str) -> bool:
-    return any(part.casefold() == ".git" for part in rel.split("/") if part)
-
-
 def _check_write_target(target, root: str) -> tuple:
-    """Verify both lexical path and realpath stay inside root and never touch .git or Claude's projects/ (case-insensitive)."""
-    lex = claude_backend._inside(target, root)
-    if lex is None or _has_git_component(lex) or claude_backend._in_settings_projects(target, root):
+    """(whether a written path stays inside root, its names there: as it was given, and where its links lead). What of it a contract
+    allows, and that it is never .git, is for the contract to say."""
+    given = claude_backend._inside(target, root)
+    if given is None:
         return False, ()
-    real_root = os.path.realpath(root)
-    raw_abs = os.path.expanduser(target) if isinstance(target, str) and target.split("/")[0] == "~" else target
-    real_target = os.path.realpath(raw_abs if os.path.isabs(raw_abs) else os.path.join(root, raw_abs))
-    real_rel = claude_backend._inside(real_target, real_root)
-    if real_rel is None or _has_git_component(real_rel):
+    try:
+        os.fsencode(target)  # not every Python raises for a lone surrogate in realpath, but all do when git is asked about the path
+        real = claude_backend._inside(os.path.realpath(os.path.join(root, claude_backend._expanded(target))), os.path.realpath(root))
+    except ValueError:  # with a NUL or a lone surrogate in it, it is the name of nothing
         return False, ()
-    return True, tuple(p for p in (lex, real_rel) if p)
+    return (False, ()) if real is None else (True, tuple(rel for rel in (given, real) if rel))
 
 
 class _WorkStream:
     """Parse Claude stream-json events for architect/implement with strict tool isolation and partial-usage fallback.
-    `ephemeral_spills` is for --no-session-persistence alone: only then does an announced spill lie below an id that is not the session's.
     `resumed` is the session that was asked for. It counts until an event names one, which replaces it: only that one can be resumed."""
 
-    def __init__(self, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False, resumed: str | None = None):
+    def __init__(self, root: str, allowed_tools: frozenset, resumed: str | None = None):
         self.root = root
         self.allowed_tools = allowed_tools
-        self.ephemeral_spills = ephemeral_spills
         self.init: dict | None = None
         self.results: list = []
         self.models: set = set()
@@ -112,9 +106,6 @@ class _WorkStream:
         self.session_id, self._is_named = resumed, False
         self.turns: dict = {}
         self.texts: list = []
-        self.outside: dict = {}
-        self.escaped: list = []
-        self.spills = claude_backend._Spills()
         self.pending_writes: dict = {}
         self.written_outside: list = []
         self.written_paths: set = set()
@@ -170,33 +161,22 @@ class _WorkStream:
     def _tool_use(self, block: dict) -> None:
         name = str(block.get("name"))
         self.tools.add(name)
-        self.spills.asked(block.get("id"))
+        if name not in ("Edit", "Write"):
+            return
         given = block["input"] if isinstance(block.get("input"), dict) else {}
-        if name in ("Edit", "Write"):
-            target = given.get("file_path")
-            ok, rels = _check_write_target(target, self.root)
-            tid = block.get("id")
-            payload = rels if ok else "%s %s" % (name, target)
-            if tid is not None:
-                self.pending_writes[tid] = (ok, payload)
-            else:
-                self._record_write(ok, payload)
+        target, tid = given.get("file_path"), block.get("id")
+        ok, rels = _check_write_target(target, self.root)
+        payload = rels if ok else "%s %s" % (name, target)
+        if tid is not None:
+            self.pending_writes[tid] = (ok, payload)
         else:
-            stray = claude_backend._stray(name, given, self.root, session_id=self.session_id, announced=self.spills.paths,
-                                          any_session=self.ephemeral_spills)
-            if stray:
-                self.outside[block.get("id")] = "%s %s" % (name, stray)
+            self._record_write(ok, payload)
 
     def _user(self, event: dict) -> None:
         blocks = event["message"].get("content")
         for block in blocks if isinstance(blocks, list) else ():
             if isinstance(block, dict) and block.get("type") == "tool_result":
-                self.spills.told(self.session_id, event, block, self.root, any_session=self.ephemeral_spills)
-                tid = block.get("tool_use_id")
-                outside = self.outside.pop(tid, None)
-                if outside and not block.get("is_error"):
-                    self.escaped.append(outside)
-                pending = self.pending_writes.pop(tid, None)
+                pending = self.pending_writes.pop(block.get("tool_use_id"), None)
                 if pending is not None and not block.get("is_error"):
                     self._record_write(*pending)
 
@@ -229,8 +209,6 @@ class _WorkStream:
         tools = {str(t) for t in given} if isinstance(given, list) else {"unknown"}
         found = ["disallowed tool %s" % t for t in sorted((tools | self.tools) - self.allowed_tools)]
         found += ["MCP servers were enabled"] if self.init.get("mcp_servers") else []
-        if self.escaped:
-            found.append("read escaped workspace: %s" % ", ".join(self.escaped[:5]))
         if self.written_outside:
             found.append("write escaped workspace: %s" % ", ".join(self.written_outside[:5]))
         return found
@@ -273,7 +251,7 @@ def _check_model_effort(seen: _WorkStream, model: str | None, effort: str | None
 
 
 def _isolation_problems(seen: _WorkStream, has_result: bool) -> list:
-    if not has_result and not (seen.init is not None or seen.escaped or seen.written_outside or (seen.tools - seen.allowed_tools)):
+    if not has_result and not (seen.init is not None or seen.written_outside or (seen.tools - seen.allowed_tools)):
         return []
     return [("isolation_violation", msg) for msg in seen.isolation()]
 
@@ -318,13 +296,12 @@ def _outcome_of(problems: list) -> str:
 
 
 def _build_claude_argv(binary: str, tools: tuple, wanted: _Wanted, *, resume_session: str | None = None, read_only: bool = False) -> list:
-    argv = [binary, "-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", ",".join(tools)]
+    argv = [binary, "-p", "--output-format", "stream-json", "--verbose", *claude_backend.CONFINED, "--tools", ",".join(tools),
+            "--permission-mode", "dontAsk" if read_only else "acceptEdits"]
     if read_only:
-        argv += ["--no-session-persistence", "--restricted", "--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none"]
-    else:
-        argv += ["--safe-mode", "--setting-sources", "", "--permission-mode", "acceptEdits"]
-        if resume_session:
-            argv += ["--resume", resume_session]
+        argv.append("--no-session-persistence")
+    elif resume_session:
+        argv += ["--resume", resume_session]
     argv += claude_backend.autocompact_argv(binary)
     for flag, val in (("--model", wanted.model), ("--effort", wanted.effort)):
         if val:
@@ -535,7 +512,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
             work_ops.save_arch_link(store, run_id, worktree_id=_worktree_id(repo.root), created_ns=base.now_ns(), **place)
             log = _WorkLog(store.log_path(run_id), "architect")
             done = proc.stream(argv, index.root, env, log, limits[0], data=prompt_text.encode("utf-8"), idle_sec=limits[1])
-        seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS), ephemeral_spills=True)
+        seen = _read_work_stream(log.path, index.root, frozenset(ARCHITECT_TOOLS))
         problems, obs_model, obs_effort, cost_usd, usage = _judge_stream(seen, done, limits, "architect", wanted)
         problems = _prioritize_problems(problems)
         output_text = seen.output_text()
@@ -682,7 +659,7 @@ def _state_before(repo: gitio.Repo, store: receipts.Store, orphan: dict, contrac
                          "that is another program by now" % (rid, pgid, record))
     before = {path: tuple(mark) for path, mark in orphan["pre_state"].items()}
     log, tools = store.log_path(rid), frozenset(IMPLEMENT_TOOLS)
-    seen = _read_work_stream(log, repo.root, tools, resumed=orphan.get("session_id")) if os.path.isfile(log) else _WorkStream(repo.root, tools)
+    seen = _read_work_stream(log, repo.root, tools) if os.path.isfile(log) else _WorkStream(repo.root, tools)
     touched = sorted({*work_ops.diff_worktree_state(repo, before), *seen.written_paths})
     problems = _isolation_problems(seen, False) + work_ops.crashed_scope(orphan, touched, contract)
     if problems:
@@ -728,8 +705,8 @@ def _load_design(ledger: receipts.Ledger, design_id: str | None) -> tuple:
     return arch, design_raw
 
 
-def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset, ephemeral_spills: bool = False, resumed: str | None = None) -> _WorkStream:
-    seen = _WorkStream(root, allowed_tools, ephemeral_spills, resumed)
+def _read_work_stream(log_path: str, root: str, allowed_tools: frozenset, resumed: str | None = None) -> _WorkStream:
+    seen = _WorkStream(root, allowed_tools, resumed)
     with open(log_path, "rb") as handle:
         for line in handle:
             seen.add(line)

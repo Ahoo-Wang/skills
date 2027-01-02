@@ -2,7 +2,6 @@ from __future__ import annotations
 # `architect --mode align`: one turn of a short dialogue with Opus, before anything is designed or written. It runs in the repository itself,
 # because Claude Code finds a session again only from the directory that it began in, and it has no tool that writes.
 
-import functools
 import os
 import re
 from dataclasses import asdict, dataclass, field
@@ -10,6 +9,8 @@ from dataclasses import asdict, dataclass, field
 from cofleet import backends, base, config, gitio, policy, proc, receipts, runs, work_ops
 from cofleet.backends import claude
 from cofleet.base import SwarmError, canonical, private_dir, say, sha256
+
+SESSION = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 
 @dataclass
@@ -41,20 +42,10 @@ class Turn:
 
 
 class _Dialogue(claude._Stream):
-    """The events of a session that is kept. Others are kept beside it, so what was spilled into files is open to its own session alone."""
+    """The events of a session that is kept, in the repository itself and not in a snapshot."""
 
     def __init__(self, root: str):
         super().__init__(backends.ViewIndex(root, "", ()))
-        self.spills.told = functools.partial(self.spills.told, any_session=False)
-
-    def _assistant(self, event: dict, blocks: list) -> None:
-        super()._assistant(event, blocks)
-        for block in (block for block in blocks if block.get("type") == "tool_use"):
-            name, given = str(block.get("name")), block["input"] if isinstance(block.get("input"), dict) else {}
-            stray = claude._stray(name, given, self.view.root, self.session_id, self.spills.paths, any_session=False)
-            self.outside.pop(block.get("id"), None)
-            if stray:
-                self.outside[block.get("id")] = "%s %s" % (name, stray)
 
     def told(self, key: str, *kinds):
         """What the one result says under a key, when it is of the right kind."""
@@ -71,7 +62,7 @@ class _Dialogue(claude._Stream):
 
 def _is_session(name) -> bool:
     """Whether a name can stand for a session, as a word of a command and as that of a file. With a dash in front it would be an option."""
-    return isinstance(name, str) and bool(claude.SESSION.match(name)) and not name.startswith("-")
+    return isinstance(name, str) and bool(SESSION.match(name)) and not name.startswith("-")
 
 
 def _read(path: str) -> str:
@@ -109,9 +100,8 @@ def _launch(repo: gitio.Repo, own: dict, order: AlignOrder, prompt: str) -> tupl
         order.max_usd if order.max_usd is not None else own["max_budget_usd"], effort_chosen=bool(order.effort or own["effort_chosen"]))
     binary = backends.get("claude")._binary()
     argv = [
-        binary, "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--safe-mode",
-        "--strict-mcp-config", "--tools", ",".join(claude.TOOLS), "--permission-mode", "dontAsk", "--permission-prompts", "none",
-        *claude.autocompact_argv(binary),
+        binary, "-p", "--output-format", "stream-json", "--verbose", *claude.CONFINED,
+        "--tools", ",".join(claude.TOOLS), "--permission-mode", "dontAsk", *claude.autocompact_argv(binary),
     ]
     for flag, value in (("--resume", order.resume_session), ("--model", request.model), ("--effort", request.effort)):
         argv += [flag, value] if value else []
@@ -159,7 +149,7 @@ def _judge(seen: _Dialogue, done: proc.Result, limits: tuple, request: backends.
     failure = claude._failure(result) if result else None
     is_begun = seen.init or seen.tools or (result and not failure)  # one that failed before that has done nothing
     texts = ["the worktree changed during the turn, through Claude or somebody else: " + ", ".join(moved[:10])] if moved else []
-    texts += [text.replace("of the snapshot", "of the repository") for text in seen.isolation()] if is_begun else []
+    texts += seen.isolation() if is_begun else []
     problems = [("isolation_violation", text) for text in texts]
     if done.cleanup != "confirmed":
         problems.append(("cleanup_unconfirmed", "something that the turn started may still be running"))

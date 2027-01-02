@@ -53,7 +53,6 @@ emit(dict({"type": "result", "subtype": "success", "is_error": False, "result": 
            "total_cost_usd": 0.42, "num_turns": 2, "usage": IN_ALL}, **SCEN.get("result", {})))
 sys.exit(SCEN.get("exit", 0))
 '''
-SAID = "<persisted-output>\nOutput too large (20.6KB). Full output saved to: %s\n\nPreview (first 2KB):\nx"
 SESSION = "sess-align-1"
 
 
@@ -250,26 +249,18 @@ class AlignTests(sup.RepoCase):
             self.assertIn("the worktree changed during the turn, through Claude or somebody else: sub", str(error), scenario)
 
     def test_a_session_that_could_do_more_than_read_is_a_violation(self):
-        outside = self.put("outside.txt", "x\n")
         for scenario, said in (
             ({"tools": ["Read", "Grep", "Glob", "Bash"]}, "it had the tool Bash"), ({"tools": None}, "it had the tool unknown"),
             ({"mcp_servers": [{"name": "x"}]}, "it had MCP servers"),
-            ({"reads": [[outside, "x"]]}, "it looked outside of the repository: Read " + outside),
         ):
             self.fake(**scenario)
             self.assertIn(said, str(self.refused("isolation_violation")[0]))
+        self.fake(tools=["Read", "Bash"], sleep=60)
+        with sup.environment(COFLEET_TEST_TIMEOUT="3"):
+            self.refused("isolation_violation")
+        self.assertEqual(self.records()[-1]["reasons"], ["isolation_violation", "timeout"], "what it could do counts for more than that it was late")
         self.fake(reads=[[os.path.join(self.repo, "src/app.py"), "x"], ["README.md", "x"]])
         self.assertEqual(self.align().outcome, "ok")
-
-    def test_a_kept_session_opens_its_own_files_and_those_of_no_other(self):
-        from cofleet.backends import claude
-        project = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", claude._slug(self.repo))
-        own, other = (self.put(os.path.join(project, name, "tool-results", "toolu_big.txt"), "x\n") for name in (SESSION, "sess-other"))
-        self.fake(reads=[["README.md", SAID % own], [own, "x"], [self.put(os.path.join(project, SESSION + ".jsonl"), "x\n"), "x"]])
-        self.assertEqual(self.align().outcome, "ok")
-        for reads in ([[other, "x"]], [["README.md", SAID % other], [other, "x"]]):  # a file of the repository may say these very words
-            self.fake(reads=reads)
-            self.assertIn("Read " + other, str(self.refused("isolation_violation")[0]))
 
     def test_a_turn_without_an_answer_says_why(self):
         self.fake(session_id="sess-gone")
@@ -441,6 +432,44 @@ class AlignTests(sup.RepoCase):
             "session_id": "sess-rotated", "resumed": True, "outcome": "ok", "reasons": [], "cwd": self.repo,
         })
         self.assertEqual(self.align(resume_session="sess-rotated").outcome, "ok")
+
+
+class NativeConfinementAlignTests(sup.RepoCase):
+    def test_leading_slash_globs_and_first_named_session_in_align_dialogue(self):
+        from cofleet import align
+        seen = align._Dialogue(self.repo)
+        for ev in (
+            {"type": "system", "subtype": "init", "session_id": "sess-first", "tools": ["Glob", "Grep", "Read"], "mcp_servers": []},
+            {"type": "assistant", "session_id": "sess-later", "parent_tool_use_id": None, "message": {
+                "id": "m1", "role": "assistant", "model": "claude-opus-5-6",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Grep", "input": {"pattern": "x", "path": "src", "glob": "/*.kt"}},
+                    {"type": "tool_use", "id": "t2", "name": "Glob", "input": {"pattern": "/src/**"}},
+                ],
+            }},
+            {"type": "user", "session_id": "sess-later", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "src/a.kt:1:x"},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "src/a.kt"},
+            ]}},
+        ):
+            seen.add((json.dumps(ev) + "\n").encode("utf-8"))
+        self.assertEqual(seen.session_id, "sess-first")
+        self.assertEqual(seen.isolation(), [])
+
+    def test_the_session_to_go_on_with_is_the_first_that_an_event_names(self):
+        from cofleet import align
+        for named, expected in (
+            ((None, "sess-1", "sess-2"), "sess-1"), (("", " ", 7, "sess-1"), "sess-1"), ((" sess-1 ", "sess-1"), " sess-1 "), (("", None), None),
+        ):
+            seen = align._Dialogue(self.repo)
+            for name in named:
+                seen.add(json.dumps({"type": "system", "subtype": "status", "session_id": name}).encode())
+            self.assertEqual(seen.session_id, expected, named)
+        self.assertFalse(align._is_session(" sess-1 "), "to the letter, so nobody can go on with that one")
+
+    def test_a_dialogue_that_does_not_say_what_it_can_do_is_a_violation(self):
+        from cofleet import align
+        self.assertEqual(align._Dialogue(self.repo).isolation(), ["the session did not say which tools it has"])
 
 
 if __name__ == "__main__":

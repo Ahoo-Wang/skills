@@ -208,5 +208,12 @@
     "change": "owner",
     "why": "Stop asking CLI-spawned review models (Claude and Codex) to transcribe view_token from index.json in prompts/review.md, prompts/delta.md, and prompts/dispute.md (design a-efad0f5644e83c25), and document in references/backends.md and references/high-risk.md that the CLI stamps view_token directly on spawned runs while external --import-host-report imports keep view_token binding and token_mismatch checks unchanged. Rule removed on purpose: asking CLI-spawned review models to copy view_token out of index.json.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/98"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "6acd792eaa66",
+    "change": "owner",
+    "why": "Replace the post-hoc JSONL read, glob, and spilled tool-results regex auditor with Claude Code's native --restricted confinement across all Claude modes (design a-a874ccdf25a9b745): remove obsolete leading-slash glob restrictions and spilled tool-results instructions from prompts/review.md, prompts/delta.md, and prompts/dispute.md, and update references/backends.md to reflect in-turn --restricted enforcement and the remaining isolation_violation conditions. Rules removed on purpose: warning reviewers against leading-slash glob patterns and restricting spilled tool-results reads to post-hoc path checks.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/100"
   }
 ]

@@ -75,5 +75,12 @@
     "change": "owner",
     "why": "Add architect --mode converge and prompts/converge.md for source-verified two-stage convergence of multiple raw audit reports into an executable zero-overlap PR DAG: require --attach (never embedding report paths in prompt.md), pass raw unabridged reports with neutral filenames without host synthesis or voting, enforce a complete claim ledger (ACCEPT/REJECT/DEFER), require caller sweeps and contract citations before accepting deletions, warn on stderr and report unread_attachments in --json across all snapshot architect modes when any attached file was not read whole, count converge as v1 under the 3-round cap, and document the three safeguards permitting Opus to reject another family's critical/high audit claim (distinct from review findings). No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/97"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "b9e68695761d",
+    "change": "owner",
+    "why": "Document in architect-implement/SKILL.md that implement now launches Claude Code with native --restricted confinement alongside --permission-mode acceptEdits (design a-a874ccdf25a9b745), so edits under .git/ and .claude/ are refused by Claude Code and made by the host directly. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/100"
   }
 ]
