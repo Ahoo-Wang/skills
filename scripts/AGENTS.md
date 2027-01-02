@@ -114,9 +114,8 @@ deleted rule or the receipts proving what breaks without it.
    of its own, and `open` on the current tree outlasts a later `fixed` on
    another one. `critical`/`high` closes by the family that raised it or by two
    others together that are both right about the current tree, `withdrawn` only
-   by the former; `medium` (for legacy blocking receipts) by any non-author
-   family; `other` closes nothing. A review whose blocking findings are all
-   waived on the same tree counts as an approval. An unsound review
+   by the former; `other` closes nothing. A review whose blocking findings are
+   all waived on the same tree counts as an approval. An unsound review
    (`REVIEW_UNSOUND`: a material `not_checked`, or the finding's own file in
    `not_checkable`) closes no `critical`/`high` finding and is no delta anchor;
    only snapshot `not_checkable` files hold with `coverage_gap`, while

@@ -180,5 +180,12 @@
     "change": "owner",
     "why": "Carry passing declared (repo) path-scoped gate runs across follow-up commits when nothing in the gate's declared paths differs from the tested tree (emitting a gate_carried note), while keeping auto gates, gates without paths, same-tree runs, and main_broken fail-closed. Rule replaced on purpose: invalidating every declared path-scoped gate on follow-up commits whose changes lie outside that gate's paths.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/90"
+  },
+  {
+    "date": "2027-01-01",
+    "skill": "5dd5ac154e3d",
+    "change": "owner",
+    "why": "Remove obsolete medium dispute table row (dispute_session_only) and the obsolete third-patch medium convention from cross-review/SKILL.md now that medium findings are advisory and never block. Rules removed on purpose: medium dispute settlement prose and the third-patch medium convention, both unreachable since PR #88/#89.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/92"
   }
 ]
