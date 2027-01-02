@@ -362,7 +362,7 @@
       "name": "Wow",
       "url": "https://github.com/Ahoo-Wang/Wow.git",
       "branch": "main",
-      "commit": "9392078b1ebb4f424156c0932bcc7584e3bf4b7b",
+      "commit": "b3365eea977a7c47ae30f07bb7dce5330d0dcf06",
       "skills_path": "skills",
       "plugins_path": "skills/plugins.json",
       "plugins": [
@@ -423,11 +423,11 @@
       ],
       "skills": {
         "wow-client": "b1e6e99351046c08cc463f62e7f908c7d028084af2c80f75d0ec05905a9ed330",
-        "wow-data-query": "bde49e1b096e76bf4903132d02ce45f2343d35a5f0582f1a14ccb42a9e3f1f21",
-        "wow-develop": "6810bea830a28a1bd22a47f0420d03ad26970fc9d4410fbaa85fc710e27cb9e0",
-        "wow-migrate": "6c4a8a84896450d7ba31a747d1199ba899cc8976af2475fefc288663ea801d77",
+        "wow-data-query": "a8a0a83f223ccc88497f223705d04733390dff8c7364d71c4bf60398a36b81fc",
+        "wow-develop": "beef0b45f876e00e7324362c65cd9d270936dfe3791bfde9e48dd236854ff997",
+        "wow-migrate": "86658726c9d59164a14ded63dbe6a603e2bb3e5d5ccfec05ec273bc1b38dab09",
         "wow-operate": "1a7cf9e54f62f2800dccde408009c0b763c3f4f0c6c32d1b38e854024f434226",
-        "wow-view-definition": "ce47d60793dd254f09951971eef0fb9eefa688e7ff8b684f74bd5dd775f0132e",
+        "wow-view-definition": "4fcce39dcc9ddfd033dd4d37f5b3952ca2d4d1ca76af0d3208a2d5d5ed6099f0",
         "wow-view-host": "b251e9c9e514620486659bc99f41774d245ca1094b5904bb0102e1a95e415b1f"
       }
     },
