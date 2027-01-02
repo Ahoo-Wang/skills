@@ -216,7 +216,8 @@ When audits or research reports say what to change, settle them in one run befor
 1. Write `converge-question.md` by [converge.md](./prompts/converge.md). **Never put the path of a report into it:** the snapshot
    holds only what is attached.
 2. **Attach every report raw and whole,** each with its own `--attach` and a neutral name (`report-a.md`), for Opus sees the
-   names. Pretty-print one-line JSON first. Never merge, shorten, filter, rank or vote on claims.
+   names. Pretty-print one-line JSON and wrap lines over 2,000 characters first. Never merge, shorten, filter, rank or vote on
+   claims.
 
 ```bash
 python3 -B -I /abs/path/to/cofleet/cli/cofleet.py architect --mode converge --prompt converge-question.md --attach report-a.md --attach report-b.md --json

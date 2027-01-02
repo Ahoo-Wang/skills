@@ -71,7 +71,7 @@
   },
   {
     "date": "2027-01-02",
-    "skill": "471cfd3283cb",
+    "skill": "f2e05dfefd49",
     "change": "owner",
     "why": "Add architect --mode converge and prompts/converge.md for source-verified two-stage convergence of multiple raw audit reports into an executable zero-overlap PR DAG: require --attach (never embedding report paths in prompt.md), pass raw unabridged reports with neutral filenames without host synthesis or voting, enforce a complete claim ledger (ACCEPT/REJECT/DEFER), require caller sweeps and contract citations before accepting deletions, warn on stderr and report unread_attachments in --json across all snapshot architect modes when any attached file was not read whole, count converge as v1 under the 3-round cap, and document the three safeguards permitting Opus to reject another family's critical/high audit claim (distinct from review findings). No rule was removed.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/97"

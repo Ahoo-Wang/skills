@@ -480,7 +480,7 @@ def _record_architect_design(store: receipts.Store, order: ArchitectOrder, place
 def _collect_architect_inputs(order: ArchitectOrder) -> dict:
     if order.mode == "converge" and not order.attach:
         raise SwarmError("usage", "architect --mode converge needs each report with --attach; a path that the prompt names is not in the snapshot")
-    inputs ={"prompt.md": work_ops.read_text_input(order.prompt_path)}
+    inputs = {"prompt.md": work_ops.read_text_input(order.prompt_path)}
     if order.mode:
         guide = os.path.join(base.PLUGIN_DIR, "skills", "architect-implement", "prompts", order.mode + ".md")
         inputs["guide/%s.md" % order.mode] = work_ops.read_text_input(guide)
@@ -489,19 +489,30 @@ def _collect_architect_inputs(order: ArchitectOrder) -> dict:
     return inputs
 
 
+def _has_overlong_line(data: bytes) -> bool:
+    return any(len(line) > view.MAX_LINE for line in data.decode("utf-8", "replace").splitlines())
+
+
 def _unread_attachments(log_path: str, index: backends.ViewIndex, inputs: dict) -> list:
-    """The attached files of which Read did not give back every line, counted as for a reviewer. That is told, and decides nothing."""
+    """The attached files that Read did not return whole (or whose lines exceed view.MAX_LINE). That is told, and decides nothing."""
+    names = [name for name in sorted(inputs) if name.startswith("attach-")]
+    if not names:
+        return []
     seen = claude_backend._Stream(index)
-    with open(log_path, "rb") as lines:
-        for line in lines:
-            seen.add(line)
-    unread = [name for name in sorted(inputs) if name.startswith("attach-") and not seen.has_all("inputs/" + name, view._count(inputs[name]))]
+    try:
+        with open(log_path, "rb") as lines:
+            for line in lines:
+                seen.add(line)
+    except OSError as error:
+        say("cofleet: warning: could not verify attached reads (%s); treating as unread: %s" % (error.strerror or error, ", ".join(names)))
+        return names
+    unread = [name for name in names if _has_overlong_line(inputs[name]) or not seen.has_all("inputs/" + name, view._count(inputs[name]))]
     if unread:
         say("cofleet: warning: architect did not read these attached files whole, so its answer may miss what they say: " + ", ".join(unread))
     return unread
 
 
-def run_architect(repo: gitio.Repo,store: receipts.Store, settings: dict, order: ArchitectOrder) -> tuple:
+def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ArchitectOrder) -> tuple:
     """Run strictly read-only Claude architect on a .git-free snapshot and write an immutable `architect` receipt."""
     if order.backend != "claude":
         raise SwarmError("usage", "architect supports only --backend claude")

@@ -39,7 +39,8 @@ Answer in this order, citing exact repository paths and line numbers:
 | Lane | Files it writes (`allowed_paths`) | Hotspots it owns | Contracts frozen before it starts | Stands on | Failing test that comes first |
 |---|---|---|---|---|---|
 
-   - Two lanes that may run at the same time share no file. Lanes that stand on one another may.
+   - Two lanes that may run at the same time share no file. Lanes that stand on one another may. Order lanes topologically so
+     every `Stands on` names only an earlier lane (combine or split cyclic groups around a frozen interface before dispatch).
    - Name every derived file, registry, schema and build entry that a lane touches. Cap a lane at about 1,500 lines of core
      diff or 20 source files.
    - For each settled lane add a fenced ```` ```cofleet-contract ```` JSON with `allowed_paths`, and where they apply

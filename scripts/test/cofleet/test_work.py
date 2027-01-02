@@ -1456,6 +1456,49 @@ class WorkTests(sup.RepoCase):
         self.assertEqual(ran.result()["unread_attachments"], [])
         self.assertNotIn("did not read", ran.err)
 
+    def test_unread_flags_overlong_line_even_when_all_line_numbers_read(self):
+        self.trust()
+        wide = self.put("wide.md", "x" * 2001 + "\n")
+        prompt = self.put("p.md", "Check.\n")
+        self.fake_work_claude(pages=[["inputs/attach-1/wide.md", 1, 1]])
+        ran = self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--attach", wide, "--json")
+        self.assertEqual(ran.result()["unread_attachments"], ["attach-1/wide.md"])
+        self.assertIn("attach-1/wide.md", ran.err)
+
+    def test_unread_replay_io_error_preserves_ok_receipt_and_skips_when_unattached(self):
+        from cofleet import config, gitio, receipts, work
+        self.trust()
+        rep = self.put("rep.md", "ok\n")
+        prompt = self.put("p.md", "Check.\n")
+        self.fake_work_claude(pages=[["inputs/attach-1/rep.md", 1, 1]])
+        repo, store, cfg = gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID), config.load_user_config()
+        real_open = open
+        log_reads = {"n": 0}
+
+        def flaky_open(path, mode="r", *a, **kw):
+            if isinstance(path, str) and path.endswith(".log") and "r" in mode:
+                log_reads["n"] += 1
+                if log_reads["n"] >= 2:
+                    raise OSError("transient log read failure")
+            return real_open(path, mode, *a, **kw)
+
+        order = work.ArchitectOrder(prompt, mode="upfront", attach=[rep])
+        err = io.StringIO()
+        with mock.patch("builtins.open", side_effect=flaky_open), contextlib.redirect_stderr(err):
+            _, body, _ = work.run_architect(repo, store, cfg, order)
+        self.assertEqual(body["outcome"], "ok")
+        self.assertEqual(order.unread_attachments, ["attach-1/rep.md"])
+        self.assertIn("attach-1/rep.md", err.getvalue())
+        self.assertEqual(len(self.receipts().of("architect")), 1)
+        # Unattached run must skip replay completely (1 log read only, no OSError).
+        log_reads["n"] = 0
+        plain = work.ArchitectOrder(prompt, mode="upfront")
+        with mock.patch("builtins.open", side_effect=flaky_open), contextlib.redirect_stderr(io.StringIO()):
+            _, plain_body, _ = work.run_architect(repo, store, cfg, plain)
+        self.assertEqual(plain_body["outcome"], "ok")
+        self.assertEqual(plain.unread_attachments, [])
+        self.assertEqual(log_reads["n"], 1)
+
     def test_the_files_of_the_worktree_stop_no_run(self):
         """Claude Code works there as it does for the user, whose own .env lies there too. What is scanned is what goes along."""
         self.commit("ignore", {".gitignore": ".env\n"})
