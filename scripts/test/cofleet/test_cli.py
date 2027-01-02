@@ -560,6 +560,7 @@ class Align(RepoCase):
 
     def test_a_session_is_for_this_mode_and_a_base_for_the_others(self):
         for args in (("--mode", "upfront", "--resume", SESSION), ("--mode", "rework", "--resume", SESSION), ("--resume", SESSION),
+                     ("--mode", "converge", "--attach", "../ask.md", "--resume", SESSION),
                      ("--mode", "upfront", "--resume", ""), ("--mode", "align", "--resume", ""), ("--mode", "align", "--base", "main")):
             ran = self.ok("architect", "--prompt", "../ask.md", *args, code=64)
             self.assertEqual((ran.error, ran.done["outcome"], ran.done["receipt"]), ("usage", "refused", None), args)

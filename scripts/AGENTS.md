@@ -164,7 +164,12 @@ deleted rule or the receipts proving what breaks without it.
    positives and disagreements are settled internally via tests or 3-party
    evidence review: a blocking finding stays open until an eligible `--delta`
    review closes it on a changed tree, a `--delta --dispute` round withdraws it
-   on the same tree, or the user waives it. **Ask the user only when**
+   on the same tree, or the user waives it.
+   In `architect --mode converge` Opus may reject a `critical`/`high` claim of
+   another family's audit, which is no review finding (those are never
+   outvoted): the owner is shown every such rejection with its counterproof from
+   the source, the family that raised it may reopen it once with new code
+   evidence, and the host never overrules. **Ask the user only when**
    (`target v2`; live CLI still requires confirmation for waivers such as
    `rework_cap`, and live skills also ask the user to choose an `architect`
    design, agree to gates in `.cofleet.json`, and approve low-quota model

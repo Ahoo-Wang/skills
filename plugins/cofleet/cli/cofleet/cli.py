@@ -67,7 +67,7 @@ def _parsers() -> dict:
         add("--effort", choices=EFFORTS)
         add("--max-usd", type=float, metavar="N")
     parsers["architect"].add_argument("--attach", metavar="FILE", action="append", default=[])
-    parsers["architect"].add_argument("--mode", choices=("upfront", "rework", "align"), help="align: one turn of a talk with Claude before any design")
+    parsers["architect"].add_argument("--mode", choices=("upfront", "rework", "converge", "align"), help="converge: check what attached reports claim, and cut it into PRs; align: one turn of a talk with Claude before any design")
     parsers["architect"].add_argument("--resume", metavar="SESSION_ID", help="with --mode align: go on with the session of an earlier turn")
     add = parsers["implement"].add_argument
     add("--contract", required=True, metavar="FILE")
@@ -284,7 +284,7 @@ def _architect(args) -> tuple:
     receipt_path, body, text = work.run_architect(place.repo, place.store, place.config, order)
     if not args.json and text:
         _show(text)
-    return body["outcome"], receipt_path, dict(body, output=text)
+    return body["outcome"], receipt_path, dict(body, output=text, **({"unread_attachments": order.unread_attachments} if order.attach else {}))
 
 
 def _implement(args) -> tuple:

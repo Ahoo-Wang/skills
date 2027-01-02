@@ -60,6 +60,16 @@ for place in SCEN.get("reads", []):
         "role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_" + place, "is_error": False, "content": "x"}],
     }})
 
+for idx, (place, first, last) in enumerate(SCEN.get("pages", []), 1):
+    tid = "tu_p_%d" % idx
+    lines = "\\n".join("line %d" % n for n in range(first, last + 1)) + "\\n"
+    emit({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "message": {
+        "id": "msg_p_%d" % idx, "role": "assistant", "model": MODEL, "usage": SPENT,
+        "content": [{"type": "tool_use", "id": tid, "name": "Read", "input": {"file_path": place, "offset": first, "limit": last - first + 1}}],
+    }})
+    emit({"type": "user", "session_id": sid, "tool_use_result": {"file": {"filePath": place, "content": lines, "startLine": first, "numLines": last - first + 1}},
+          "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": False, "content": lines}]}})
+
 spill = SCEN.get("spill")  # a result that is too long lies in a file, and is read back from there
 if spill:
     own = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", re.sub("[^A-Za-z0-9]", "-", os.getcwd()), spill["folder"])
@@ -167,6 +177,7 @@ class WorkTests(sup.RepoCase):
         self.git("checkout", "-q", "main")
         ran_head = self.ok("architect", "--prompt", prompt, "--json")
         self.assertEqual(ran_head.result()["outcome"], "ok")
+        self.assertNotIn("unread_attachments", ran_head.result(), "nothing was attached")
         self.assertFalse(self.calls()[-1]["has_git"])
 
     def test_implement_accept_edits_and_data_only_requested_operations(self):
@@ -1386,11 +1397,108 @@ class WorkTests(sup.RepoCase):
     def test_a_mode_without_its_guide_is_refused(self):
         from cofleet import base, work
         prompt = self.put("p.md", "Design.")
-        for mode in ("upfront", "rework"):
-            order = work.ArchitectOrder(prompt, mode=mode)
+        report = self.put("r.md", "Claim.\n")
+        for mode, attach in (("upfront", []), ("rework", []), ("converge", [report])):
+            order = work.ArchitectOrder(prompt, mode=mode, attach=attach)
             self.assertTrue(work._collect_architect_inputs(order)["guide/%s.md" % mode].strip())
             with mock.patch.object(base, "PLUGIN_DIR", self.tmp):
                 self.assertIn(mode + ".md", str(self.assertRaisesCode("usage", work._collect_architect_inputs, order)))
+
+    def test_converge_without_a_report_is_refused(self):
+        self.trust()
+        self.fake_work_claude()
+        prompt = self.put("c.md", "Converge.\n")
+        ran = self.ok("architect", "--mode", "converge", "--prompt", prompt, code=64)
+        self.assertEqual(ran.error, "usage")
+        self.assertIn("--attach", ran.err)
+        self.assertEqual((self.calls(), self.receipts().of("architect")), ([], []))
+
+    def test_converge_is_one_run_with_its_guide(self):
+        from cofleet import receipts, work_ops
+        self.trust()
+        a = self.put(os.path.join(self.tmp, "d1", "report.md"), "line 1\nline 2\n")
+        b = self.put(os.path.join(self.tmp, "d2", "report.md"), "line 1\nline 2\n")
+        prompt = self.put("c.md", "Converge both.\n")
+        self.fake_work_claude(pages=[["inputs/attach-1/report.md", 1, 2], ["inputs/attach-2/report.md", 1, 2]])
+        ran = self.ok("architect", "--mode", "converge", "--prompt", prompt, "--attach", a, "--attach", b, "--json")
+        self.assertEqual(len(self.calls()), 1)
+        recs = self.receipts().of("architect")
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(set(recs[0]["body"]["input_sha256"]), {"prompt.md", "guide/converge.md", "attach-1/report.md", "attach-2/report.md"})
+        self.assertEqual(ran.result()["unread_attachments"], [])
+        self.assertNotIn("unread_attachments", recs[0]["body"])
+        links = work_ops.load_design_links(receipts.Store(sup.REPO_ID))
+        self.assertEqual(links[-1]["mode"], "converge")
+
+    def test_unread_attachment_is_told_in_every_mode(self):
+        self.trust()
+        self.commit("change", {"src/app.py": "x = 2\n"})
+        part = self.put("part.md", "".join("l%d\n" % n for n in range(1, 11)))
+        skip = self.put("skip.md", "a\nb\nc\n")
+        prompt = self.put("p.md", "Check.\n")
+        for mode in (None, "upfront", "rework", "converge"):
+            self.fake_work_claude(pages=[["inputs/attach-1/part.md", 1, 5]])
+            args = ["architect", "--prompt", prompt, "--attach", part, "--attach", skip, "--json"]
+            if mode:
+                args[1:1] = ["--mode", mode]
+            ran = self.ok(*args)
+            self.assertEqual(ran.result()["unread_attachments"], ["attach-1/part.md", "attach-2/skip.md"], mode)
+            self.assertIn("attach-1/part.md", ran.err, mode)
+            self.assertIn("attach-2/skip.md", ran.err, mode)
+            self.assertNotIn("unread_attachments", self.receipts().of("architect")[-1]["body"], mode)
+
+    def test_unread_is_empty_when_parts_join(self):
+        self.trust()
+        whole = self.put("whole.md", "".join("l%d\n" % n for n in range(1, 11)))
+        prompt = self.put("p.md", "Check.\n")
+        self.fake_work_claude(pages=[["inputs/attach-1/whole.md", 1, 6], ["inputs/attach-1/whole.md", 7, 10]])
+        ran = self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--attach", whole, "--json")
+        self.assertEqual(ran.result()["unread_attachments"], [])
+        self.assertNotIn("did not read", ran.err)
+
+    def test_unread_flags_overlong_line_even_when_all_line_numbers_read(self):
+        self.trust()
+        prompt = self.put("p.md", "Check.\n")
+        for idx, text in enumerate(("x" * 2001 + "\n", "x" * 1500 + "\f" + "x" * 1500 + "\n", "x" * 1500 + "\u2028" + "x" * 1500 + "\n"), 1):
+            wide = self.put("wide%d.md" % idx, text)
+            self.fake_work_claude(pages=[["inputs/attach-1/wide%d.md" % idx, 1, 1]])
+            ran = self.ok("architect", "--mode", "upfront", "--prompt", prompt, "--attach", wide, "--json")
+            self.assertEqual(ran.result()["unread_attachments"], ["attach-1/wide%d.md" % idx], idx)
+            self.assertIn("attach-1/wide%d.md" % idx, ran.err, idx)
+
+    def test_unread_replay_io_error_preserves_ok_receipt_and_skips_when_unattached(self):
+        from cofleet import config, gitio, receipts, work
+        self.trust()
+        rep = self.put("rep.md", "ok\n")
+        prompt = self.put("p.md", "Check.\n")
+        self.fake_work_claude(pages=[["inputs/attach-1/rep.md", 1, 1]])
+        repo, store, cfg = gitio.open_repo(self.repo), receipts.Store(sup.REPO_ID), config.load_user_config()
+        real_open = open
+        log_reads = {"n": 0}
+
+        def flaky_open(path, mode="r", *a, **kw):
+            if isinstance(path, str) and path.endswith(".log") and "r" in mode:
+                log_reads["n"] += 1
+                if log_reads["n"] >= 2:
+                    raise OSError("transient log read failure")
+            return real_open(path, mode, *a, **kw)
+
+        order = work.ArchitectOrder(prompt, mode="upfront", attach=[rep])
+        err = io.StringIO()
+        with mock.patch("builtins.open", side_effect=flaky_open), contextlib.redirect_stderr(err):
+            _, body, _ = work.run_architect(repo, store, cfg, order)
+        self.assertEqual(body["outcome"], "ok")
+        self.assertEqual(order.unread_attachments, ["attach-1/rep.md"])
+        self.assertIn("attach-1/rep.md", err.getvalue())
+        self.assertEqual(len(self.receipts().of("architect")), 1)
+        # Unattached run must skip replay completely (1 log read only, no OSError).
+        log_reads["n"] = 0
+        plain = work.ArchitectOrder(prompt, mode="upfront")
+        with mock.patch("builtins.open", side_effect=flaky_open), contextlib.redirect_stderr(io.StringIO()):
+            _, plain_body, _ = work.run_architect(repo, store, cfg, plain)
+        self.assertEqual(plain_body["outcome"], "ok")
+        self.assertEqual(plain.unread_attachments, [])
+        self.assertEqual(log_reads["n"], 1)
 
     def test_the_files_of_the_worktree_stop_no_run(self):
         """Claude Code works there as it does for the user, whose own .env lies there too. What is scanned is what goes along."""

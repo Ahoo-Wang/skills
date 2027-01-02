@@ -32,6 +32,7 @@ class ArchitectOrder:
     max_usd: float | None = None
     timeout: int | None = None
     mode: str | None = None
+    unread_attachments: list = field(default_factory=list)  # what was attached and not read whole. Its receipt has no place for it
 
 
 @dataclass
@@ -477,6 +478,8 @@ def _record_architect_design(store: receipts.Store, order: ArchitectOrder, place
 
 
 def _collect_architect_inputs(order: ArchitectOrder) -> dict:
+    if order.mode == "converge" and not order.attach:
+        raise SwarmError("usage", "architect --mode converge needs each report with --attach; a path that the prompt names is not in the snapshot")
     inputs = {"prompt.md": work_ops.read_text_input(order.prompt_path)}
     if order.mode:
         guide = os.path.join(base.PLUGIN_DIR, "skills", "architect-implement", "prompts", order.mode + ".md")
@@ -484,6 +487,29 @@ def _collect_architect_inputs(order: ArchitectOrder) -> dict:
     for idx, path in enumerate(order.attach, 1):
         inputs["attach-%d/%s" % (idx, os.path.basename(path))] = work_ops.read_text_input(path)
     return inputs
+
+
+def _has_overlong_line(data: bytes) -> bool:
+    return any(len((line[:-1] if line.endswith(b"\r") else line).decode("utf-8", "replace")) > view.MAX_LINE for line in data.split(b"\n"))
+
+
+def _unread_attachments(log_path: str, index: backends.ViewIndex, inputs: dict) -> list:
+    """The attached files that Read did not return whole (or whose lines exceed view.MAX_LINE). That is told, and decides nothing."""
+    names = [name for name in sorted(inputs) if name.startswith("attach-")]
+    if not names:
+        return []
+    seen = claude_backend._Stream(index)
+    try:
+        with open(log_path, "rb") as lines:
+            for line in lines:
+                seen.add(line)
+    except OSError as error:
+        say("cofleet: warning: could not verify attached reads (%s); treating as unread: %s" % (error.strerror or error, ", ".join(names)))
+        return names
+    unread = [name for name in names if _has_overlong_line(inputs[name]) or not seen.has_all("inputs/" + name, view._count(inputs[name]))]
+    if unread:
+        say("cofleet: warning: architect did not read these attached files whole, so its answer may miss what they say: " + ", ".join(unread))
+    return unread
 
 
 def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order: ArchitectOrder) -> tuple:
@@ -527,6 +553,7 @@ def run_architect(repo: gitio.Repo, store: receipts.Store, settings: dict, order
         if problems:
             raise SwarmError(problems[0][0], "; ".join("%s (%s)" % (msg, code) for code, msg in problems), receipt=receipt_path)
         _record_architect_design(store, order, place, subject is not None, run_id, out_path)
+        order.unread_attachments = _unread_attachments(log.path, index, inputs)
         return receipt_path, body, output_text
     finally:
         lease.release()
