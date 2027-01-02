@@ -1,7 +1,7 @@
 {
   "name": "ahoo-agent-skills",
   "description": "Local skills kept here: project-spec (mends repository rules such as AGENTS.md and CLAUDE.md) and engineering-standards (invariant-first fixes, module boundaries, and open-source benchmarking).",
-  "version": "1.0.0+30b4f87e4f84",
+  "version": "1.0.0+73d7e57a0f4c",
   "author": {
     "name": "Ahoo Wang",
     "email": "ahoowang@gmail.com"
