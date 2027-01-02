@@ -541,14 +541,14 @@ def _notes_on_votes(line: Lineage, risk: str):
 
 
 def _arbitrated_notes(line: Lineage) -> list:
-    """What Claude has taken back by its final word alone: the family that raised it has not, so the user may want to look at that."""
+    """What Claude took back by its final word alone while the raiser's latest sound word on that code is not withdrawn."""
     now, found = line.situation, []
     for uid, finding, raised in line.closed_findings():
         own, (said, by) = raised["body"]["family"], last_word(uid, raised, now.receipts, line.authors, line.now, line.reachable, now.file_blobs)
         is_final = said == "withdrawn" and FINAL_RULES in line.started_by_id.get(by["body"]["run_id"], by)["body"].get("input_sha256", ())
-        agreed = any(r["body"]["family"] == own and is_same_spot(finding["file"], r["subject"], by["subject"], now.file_blobs)
-                     and _word_on(uid, finding, raised, r, True, True) == "withdrawn" for r in line.reviews)
-        if is_final and finding["severity"] == "high" and own != "claude" and not agreed:
+        words = [w for r in sorted(line.reviews, key=line._started_ns, reverse=True) if r["body"]["family"] == own and is_same_spot(finding["file"], r["subject"], by["subject"], now.file_blobs)
+                 for w in (_word_on(uid, finding, raised, r, True, DISPUTE_PROMPT in line.started_by_id.get(r["body"]["run_id"], r)["body"].get("input_sha256", ())),) if w]
+        if is_final and finding["severity"] == "high" and own != "claude" and (not words or words[0] != "withdrawn"):
             found.append("arbitrated: %s (high, raised by %s) withdrawn by claude in %s" % (uid, own, by["id"]))
     return found
 

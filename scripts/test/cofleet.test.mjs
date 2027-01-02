@@ -249,9 +249,13 @@ describe("cofleet: its files", () => {
     const declared = JSON.parse(at(".cofleet.json"));
     assert.deepEqual(Object.keys(declared), ["schema_version", "high_risk_paths"], "no gates: nothing would run them");
     assert.deepEqual(declared.high_risk_paths, [
-      "AGENTS.md", "scripts/AGENTS.md", "repos.json", "plugins/cofleet/**",
+      "AGENTS.md", "scripts/AGENTS.md", "repos.json",
+      "plugins/cofleet/cli/schemas/**", "plugins/cofleet/hooks/**",
+      "plugins/cofleet/cli/cofleet/receipts.py", "plugins/cofleet/cli/cofleet/policy.py", "plugins/cofleet/cli/cofleet/ship.py",
+      "plugins/cofleet/cli/cofleet/work.py", "plugins/cofleet/cli/cofleet/work_ops.py", "plugins/cofleet/cli/cofleet/leak.py",
+      "plugins/cofleet/cli/cofleet/ship_scan.py", "plugins/cofleet/cli/cofleet/backends/**",
       "plugins/ahoo-claude-swarm/**", "plugins/ahoo-agent-skills/**", "scripts/*.mjs", "scripts/lib/**", "scripts/CLAUDE.md", "schemas/**", ".github/**",
-    ], "what ships and what agents are told is of high risk, and a change of the tests alone is routine");
+    ], "irreversible runtime, schema, policy, hook, and delivery boundaries are high risk; read-only UI, docs, and tests are routine");
     assert.match(JSON.parse(at("package.json")).scripts.test, /^node --test 'scripts\/test\/\*\.test\.mjs' && node scripts\/skills\.mjs check$/);
 
     const ci = at(".github/workflows/ci.yml");

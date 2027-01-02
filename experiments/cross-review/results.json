@@ -229,5 +229,12 @@
     "change": "owner",
     "why": "Adopt the one-look second-family policy, Claude final word on high findings with critical-redline severity rubric, and slimmed irreversibility-based risk triggers across cross-review/SKILL.md, references/high-risk.md, references/workflow.md, and prompts/{review,delta,dispute}.md (design a-2925fadec031ec3e): upgrade data loss/corruption, security/auth, leaked secrets, and isolation breaches to critical; let the second family read blind once while CLI Claude (stamped with policy/final-v1 alongside policy/closing-v2) closes or arbitrates high findings on subsequent trees; remove arbitrary size/doc high-risk triggers and React hooks/ false positives while adding schema/persistence/SQL triggers. Rules removed on purpose: requiring second-family delta re-runs on non-critical high-risk fixes and letting Codex block Claude on non-critical high disputes.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/104"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "489fc19ae4bd",
+    "change": "owner",
+    "why": "Clarify severity boundaries in prompts/review.md and prompts/delta.md (design trade-offs, harmless transitional UI boundaries, and no-behavior-impact literal task-wording nits are at most medium, never high, while real behavioral bugs are high and irreversible redlines are critical) and note in cross-review/SKILL.md to run Claude --delta --dispute arbitration directly when Claude R1 approved and Codex R1 raises only a non-behavioral trade-off/wording high. No rule was removed.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/105"
   }
 ]
