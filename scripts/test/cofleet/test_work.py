@@ -2682,23 +2682,33 @@ class NativeConfinementTests(sup.RepoCase):
         self.assertNotEqual(own["body"]["contract_sha256"], plain, "an older CLI goes on with none of ours")
         self.ok(*implement, "--continue-run", own["id"])
 
-    def test_duplicate_model_only_operations_are_deduplicated(self):
+    def test_contract_echo_dedup_and_malformed_model_op_paths(self):
         from cofleet import work, work_ops
-        self.put(os.path.join(self.repo, "src/old.py"), "x = 1\n")
-        self.put(os.path.join(self.repo, "src/a.py"), "a = 1\n")
-        cpath = self.put("c-dup.json", json.dumps({"allowed_paths": ["src/"]}))
-        contract, _ = work_ops.load_contract(cpath)
-        dup_delete = {"op": "delete", "path": "src/old.py"}
-        dup_rename = {"op": "rename", "src": "src/a.py", "dst": "src/b.py"}
-        model_text = (
-            "```cofleet-ops\n" + json.dumps([dup_delete, dup_delete, dup_rename]) + "\n```\n"
-            "```cofleet-ops\n" + json.dumps([dup_delete, dup_rename]) + "\n```\n"
-        )
-        applied, violations, errors = work._apply_requested_ops(contract, model_text, self.repo, True)
-        self.assertEqual((violations, errors), ([], []))
-        self.assertEqual(len(applied), 2)
-        self.assertFalse(os.path.exists(os.path.join(self.repo, "src/old.py")))
-        self.assertTrue(os.path.exists(os.path.join(self.repo, "src/b.py")))
+        # Partial echo of overlapping contract renames runs contract once with zero data loss.
+        self.put(os.path.join(self.repo, "src/current.py"), "CUR")
+        self.put(os.path.join(self.repo, "src/next.py"), "NXT")
+        r1 = {"op": "rename", "src": "src/current.py", "dst": "src/previous.py"}
+        r2 = {"op": "rename", "src": "src/next.py", "dst": "src/current.py"}
+        c1 = self.put("c-part.json", json.dumps({"allowed_paths": ["src/"], "requested_operations": [r1, r2]}))
+        contract1, _ = work_ops.load_contract(c1)
+        applied, violations, errors = work._apply_requested_ops(contract1, "```cofleet-ops\n" + json.dumps([r1]) + "\n```", self.repo, True)
+        self.assertEqual((violations, errors, len(applied)), ([], [], 2))
+        for name, expected in (("previous.py", "CUR"), ("current.py", "NXT")):
+            with open(os.path.join(self.repo, "src/" + name), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), expected, name)
+        # Full echo of [rename, chmod] contract pair runs once without usage failure.
+        self.put(os.path.join(self.repo, "src/old.sh"), "#!/bin/sh\n")
+        pair = [{"op": "rename", "src": "src/old.sh", "dst": "src/new.sh"}, {"op": "chmod", "path": "src/new.sh", "mode": "0755"}]
+        c2 = self.put("c-pair.json", json.dumps({"allowed_paths": ["src/"], "requested_operations": pair}))
+        contract2, _ = work_ops.load_contract(c2)
+        applied, violations, errors = work._apply_requested_ops(contract2, "```cofleet-ops\n" + json.dumps(pair) + "\n```", self.repo, True)
+        self.assertEqual((violations, errors, len(applied)), ([], [], 2))
+        # Malformed non-string path returns unsupported_operation instead of TypeError.
+        c3 = self.put("c-bad.json", json.dumps({"allowed_paths": ["src/"]}))
+        contract3, _ = work_ops.load_contract(c3)
+        _, violations, errors = work._apply_requested_ops(contract3, '```cofleet-ops\n[{"op":"delete","path":[]}]\n```', self.repo, True)
+        self.assertEqual(violations, [])
+        self.assertEqual(errors[0][0], "unsupported_operation")
 
     def test_rename_rotation_preserves_all_files_without_dropping_reused_rename(self):
         from cofleet import work, work_ops
