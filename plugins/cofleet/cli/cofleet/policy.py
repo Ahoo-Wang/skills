@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from cofleet import risk as risk_mod
 from cofleet.base import SwarmError
 from cofleet.receipts import (
-    DISPUTE_PROMPT, FAILED, FINAL_RULES, SERIOUS, _word_on, blocking, changed, is_closed, is_legacy_medium_only, is_same_spot, is_taken_back, is_unsound, last_word, relates, said_here,
+    DISPUTE_PROMPT, FAILED, FINAL_RULES, SERIOUS, Word, _word_on, blocking, changed, is_closed, is_legacy_medium_only, is_same_spot, is_taken_back, is_unsound, last_word, relates, said_here,
 )
 from cofleet.risk import highest
 
@@ -546,7 +546,7 @@ def _arbitrated_notes(line: Lineage) -> list:
     for uid, finding, raised in line.closed_findings():
         own, (said, by) = raised["body"]["family"], last_word(uid, raised, now.receipts, line.authors, line.now, line.reachable, now.file_blobs)
         is_final = said == "withdrawn" and FINAL_RULES in line.started_by_id.get(by["body"]["run_id"], by)["body"].get("input_sha256", ())
-        words = [w for r in sorted(line.reviews, key=line._started_ns, reverse=True) if r["body"]["family"] == own and not is_unsound(r["body"], finding["file"]) and is_same_spot(finding["file"], r["subject"], by["subject"], now.file_blobs)
+        words = [w for r in sorted(line.reviews, key=line._started_ns, reverse=True) if Word(0, "", r, True, False, False, False, False).speaker == Word(0, "", raised, True, False, False, False, False).speaker and not is_unsound(r["body"], finding["file"]) and is_same_spot(finding["file"], r["subject"], by["subject"], now.file_blobs)
                  for w in (_word_on(uid, finding, raised, r, True, DISPUTE_PROMPT in line.started_by_id.get(r["body"]["run_id"], r)["body"].get("input_sha256", ())),) if w]
         if is_final and finding["severity"] == "high" and own != "claude" and (not words or words[0] != "withdrawn"):
             found.append("arbitrated: %s (high, raised by %s) withdrawn by claude in %s" % (uid, own, by["id"]))

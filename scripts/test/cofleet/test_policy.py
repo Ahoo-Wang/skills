@@ -3049,6 +3049,29 @@ class OneLook(unittest.TestCase):
         found_u = evaluate(situation(hu, a2, codex_enabled=True))
         self.assertNotIn("open_blocking", [h.code for h in found_u.holds])
         self.assertEqual([n for n in found_u.notes if n.startswith("arbitrated: ")], [])
+        # Distinct `other` models never override or suppress each other's latest sound word in `_arbitrated_notes`.
+        ho1 = History(is_final=True)
+        uo1 = ho1.review(a1, source="host", family="other", model="glm-5", read_evidence="host_subagent", outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        ho1.dispute(a1, [uo1], "other", "withdrawn", source="host", model="glm-5", read_evidence="host_subagent")
+        ho1.dispute(a1, [uo1], "other", "open", source="host", model="qwen-3", read_evidence="host_subagent")
+        ho1.dispute(a1, [uo1], "claude")
+        self.assertEqual([n for n in evaluate(situation(ho1, a1, codex_enabled=True)).notes if n.startswith("arbitrated: ")], [])
+        ho2 = History(is_final=True)
+        uo2 = ho2.review(a1, source="host", family="other", model="glm-5", read_evidence="host_subagent", outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        ho2.dispute(a1, [uo2], "other", "withdrawn", source="host", model="qwen-3", read_evidence="host_subagent")
+        r_o2 = ho2.dispute(a1, [uo2], "claude")
+        self.assertEqual([n for n in evaluate(situation(ho2, a1, codex_enabled=True)).notes if n.startswith("arbitrated: ")],
+                         ["arbitrated: %s (high, raised by other) withdrawn by claude in %s" % (uo2, r_o2["id"])])
+        # Overlapping runs finishing out of start order: later `_started_ns` wins over later review `created_ns`.
+        for first_said, second_said, want_note in (("open", "withdrawn", False), ("withdrawn", "open", True)):
+            ht = History(is_final=True)
+            ut = ht.review(a1, outcome="changes_requested", findings=[finding()], **SecondDelta.CODEX)["body"]["finding_index"][0]["uid"]
+            r1 = ht.dispute(a1, [ut], "openai", first_said, model="gpt-6.3-astra", read_evidence="shell_heuristic")
+            r2 = ht.dispute(a1, [ut], "openai", second_said, model="gpt-6.3-astra", read_evidence="shell_heuristic")
+            r1["created_ns"], r2["created_ns"] = r2["created_ns"] + 1, r1["created_ns"]  # r1 finished after r2, but r2 started later
+            rt = ht.dispute(a1, [ut], "claude")
+            notes_t = [n for n in evaluate(situation(ht, a1, codex_enabled=True)).notes if n.startswith("arbitrated: ")]
+            self.assertEqual(notes_t, ["arbitrated: %s (high, raised by openai) withdrawn by claude in %s" % (ut, rt["id"])] if want_note else [], (first_said, second_said))
         # A Claude delta that fixes Codex's prior finding and has its own raised high finding withdrawn on the same tree settles with zero waivers.
         h2, u0 = self.both_looked()
         delta = h2.review(subject(2), mode="delta", outcome="changes_requested", dispositions={u0: "fixed"}, findings=[finding("F9")], risk="high")
