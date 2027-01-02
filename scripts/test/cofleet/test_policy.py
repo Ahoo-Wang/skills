@@ -2783,5 +2783,91 @@ class BlindOnceVoteRule(unittest.TestCase):
             self.assertEqual(policy.Lineage(now).awaits_delta("openai"), expected, host)
 
 
+class OneLook(unittest.TestCase):
+    """Red-Before-Fix guards for Option B: second family reads blind once, Claude settles high findings and approves."""
+
+    def _with_final(self, history, run_id):
+        """Stamp the policy/final-v1 marker onto a started receipt's input_sha256."""
+        for r in history.receipts:
+            if r["id"] == run_id:
+                r["body"]["input_sha256"]["policy/final-v1"] = "0" * 64
+                return
+
+    def test_high_risk_second_family_blind_once_then_claude_delta_settles(self):
+        history = History(is_strict=True)
+        r_claude = history.review(subject(1), outcome="changes_requested", findings=[finding("F1")], risk="high")
+        r_codex = history.review(subject(1), outcome="changes_requested", findings=[finding("F2")], risk="high", **SecondDelta.CODEX)
+        u1 = r_claude["body"]["finding_index"][0]["uid"]
+        u2 = r_codex["body"]["finding_index"][0]["uid"]
+        delta = history.review(amended(2), mode="delta", dispositions={u1: "fixed", u2: "fixed"}, risk="high")
+        self._with_final(history, delta["body"]["run_id"])
+        now = situation(history, amended(2), floor=HIGH, codex_enabled=True)
+        verdict = evaluate(now)
+        self.assertEqual(verdict.holds, [])
+        self.assertEqual(policy.next_actions(now), [{"action": "ready_to_ship"}])
+        reviews, _ = ship._evidence_ids(now, "high")
+        self.assertEqual(set(reviews), {delta["id"], r_codex["id"]})
+
+    def test_claude_arbitrates_codex_high_dispute_alone_with_note_while_critical_stays_open(self):
+        for severity, expect_open in (("high", False), ("critical", True)):
+            history = History(is_strict=True)
+            r_codex = history.review(subject(1), outcome="changes_requested", findings=[finding("F1", severity=severity)], risk="high", **SecondDelta.CODEX)
+            uid = r_codex["body"]["finding_index"][0]["uid"]
+            history.dispute(subject(1), [uid], family="openai", said="open", model="gpt-6.3-astra", read_evidence="shell_heuristic")
+            arb = history.dispute(subject(1), [uid], family="claude", said="withdrawn")
+            self._with_final(history, arb["body"]["run_id"])
+            now = situation(history, subject(1), floor=HIGH, codex_enabled=True)
+            verdict = evaluate(now)
+            has_open = any(h.code == "open_blocking" for h in verdict.holds)
+            self.assertIs(has_open, expect_open, severity)
+            if not expect_open:
+                self.assertTrue(any(n.startswith("arbitrated:") and uid in n and arb["id"] in n for n in verdict.notes), verdict.notes)
+
+    def test_host_claude_and_pre_final_delta_cannot_arbitrate_codex_high(self):
+        # Host report claiming family claude never gets final power.
+        h1 = History(is_strict=True)
+        r1 = h1.review(subject(1), outcome="changes_requested", findings=[finding("F1")], risk="high", **SecondDelta.CODEX)
+        u1 = r1["body"]["finding_index"][0]["uid"]
+        arb1 = h1.review(subject(1), source="host", mode="delta", is_dispute=True, family="claude", dispositions={u1: "withdrawn"})
+        self._with_final(h1, arb1["body"]["run_id"])
+        self.assertIn("open_blocking", holds(h1, subject(1), floor=HIGH, codex_enabled=True))
+        # CLI Claude delta WITHOUT policy/final-v1 keeps pre-final rules (cannot close Codex's high alone).
+        h2 = History(is_strict=True)
+        r2 = h2.review(subject(1), outcome="changes_requested", findings=[finding("F1")], risk="high", **SecondDelta.CODEX)
+        u2 = r2["body"]["finding_index"][0]["uid"]
+        h2.review(amended(2), mode="delta", dispositions={u2: "fixed"}, risk="high")
+        self.assertIn("open_blocking", holds(h2, amended(2), floor=HIGH, codex_enabled=True))
+
+    def test_routine_claude_authored_uses_codex_look_then_claude_delta(self):
+        history = History(is_strict=True)
+        r_codex = history.review(subject(1), authors=("claude",), outcome="changes_requested", findings=[finding("F1")], **SecondDelta.CODEX)
+        uid = r_codex["body"]["finding_index"][0]["uid"]
+        delta = history.review(amended(2), authors=("claude",), mode="delta", dispositions={uid: "fixed"})
+        self._with_final(history, delta["body"]["run_id"])
+        self.assertEqual(holds(history, amended(2), codex_enabled=True), [])
+
+    def test_new_high_risk_file_after_look_reasks_codex_blind(self):
+        history = History(is_strict=True)
+        history.review(subject(1, files=("src/auth.py",)), risk="high")
+        history.review(subject(1, files=("src/auth.py",)), risk="high", **SecondDelta.CODEX)
+        about2 = subject(2, files=("src/auth.py", "db/schema.sql"))
+        history.review(about2, mode="delta", risk="high")
+        floor = ("high", ["security: src/auth.py", "schema: db/schema.sql"])
+        now = situation(history, about2, floor=floor, codex_enabled=True)
+        self.assertIn("second_family_missing", [h.code for h in evaluate(now).holds])
+        actions = [(a["action"], a.get("reviewer"), a.get("mode")) for a in policy.next_actions(now)]
+        self.assertIn(("run_review", "codex", "blind"), actions)
+
+    def test_single_waiver_clears_claude_delta_finding_without_amplification(self):
+        history = History(is_strict=True)
+        history.review(subject(1), risk="high")
+        history.review(subject(1), risk="high", **SecondDelta.CODEX)
+        delta = history.review(amended(2), mode="delta", outcome="changes_requested", findings=[finding("F1")], risk="high")
+        self._with_final(history, delta["body"]["run_id"])
+        uid = delta["body"]["finding_index"][0]["uid"]
+        history.waive(amended(2), "open_blocking", uids=[uid])
+        self.assertEqual(holds(history, amended(2), floor=HIGH, codex_enabled=True), [])
+
+
 if __name__ == "__main__":
     unittest.main()
