@@ -7,8 +7,8 @@
 
 | | Who | What counts |
 |---|---|---|
-| First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After findings a delta run [can be enough](#when-a-delta-run-is-enough) |
-| Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after findings a Codex delta run [can be enough](#when-a-delta-run-is-enough) |
+| First approval | the CLI | a blind run, no `--delta` and no `--prompt`; its events show that every changed file was read whole, and which model it was. After one a delta run [is enough](#when-a-delta-run-is-enough) |
+| Second approval | `--backend codex`, or the critic of the host, of another family of models that wrote no part of the change | a blind run that covers every changed file; after one by Codex its delta run [is enough](#when-a-delta-run-is-enough) |
 | Gates | the target branch declares them in `.cofleet.json` (`repo`) | every declared gate that is for this change by its [`paths`](./workflow.md#declare-the-gates) passed on this tree, or once the target has moved, on the merge with it. A gate with `paths` keeps a pass from an earlier commit or merge while nothing in these differs (`gate_carried: …`), but not while the target is marked as broken. Auto-discovered (`auto`) gates are advisory only |
 
 Both approvals are for exactly the tree of `HEAD`, and for the whole change since it left the target.
@@ -32,9 +32,9 @@ What follows from that:
 - **`high`, second approval:** a family that wrote nothing. A critic on Gemini does not count for what Gemini wrote while
   Codex can be asked. When no such family is left, its vote counts all the same, and `verify` notes
   `independence: session_only`: tell the user.
-- **`routine`:** one blind approval of a family that wrote nothing, or after a small fix
-  [its delta run](#on-routine-risk-one-after-a-small-fix). When nobody can be asked but authors, two different families have to
-  approve, both blindly.
+- **`routine`:** one blind approval of a family that wrote nothing, or after a blind review
+  [its delta run](#when-a-delta-run-is-enough). When nobody can be asked but authors, two different families have to approve,
+  both blindly.
 
 A family can be asked when it is Claude Code, the family of the host unless the settings switch it off, or Codex when it is
 installed, switched on, and not [taken back](./backends.md#a-no-from-before) by the user.
@@ -53,11 +53,10 @@ then: one of Codex and one of the critic of the host, and not both of families t
    the other.
 3. [Dispute](#when-a-finding-is-disputed) what is no defect while the tree is still the same. Mend the rest, all at once, and
    commit.
-4. Now, on the new tree and side by side: one `--delta` run for the old findings, by the family that
-   [may close them](#findings-that-stay-open), and one fresh blind review by the second family. When you know already that the
-   delta run [will not be enough](#when-a-delta-run-is-enough), start the fresh blind run of the CLI beside it as well.
+4. Now, on the new tree and side by side: one `--delta` run by each CLI family that has [looked blindly](#when-a-delta-run-is-enough),
+   among them the one that [may close the findings](#findings-that-stay-open), or a fresh blind review by the critic of the host.
 5. Run `gate`, which takes every gate that is missing.
-6. `verify`. When it says `review_missing`, run the blind review by the CLI after all.
+6. `verify`. Its `next_actions` name whoever is missing, with the `mode` of the run.
 
 All of this goes with `doctor`, `review`, `architect`, `implement`, `gate`, `verify`, `waive` and `main-broken`, using
 Claude Code as the first reviewer and either Antigravity's blind critic or optional `--backend codex` (`openai` family,
@@ -71,50 +70,30 @@ this tree, or lets one of the two review again, the CLI reviews it all the same.
 
 ## When a delta run is enough
 
-A delta run was told what to look for. Still it reads the whole change, so on `high` risk a clean CLI delta run can stand in
-for a blind review by its own family, Claude for the first approval or Codex (`--backend codex --delta`) for the second. That
-spares a full blind review after every mended finding. All of this has to hold for each delta vote:
+A family reads the change blind once. After that a clean CLI delta run is its vote, however much has changed since and in
+however many rounds: it still reads every patch whole. All of this has to hold:
 
-- The delta run is one of the CLI (Claude Code with `tool_exact` for the first vote; Codex with `shell_heuristic` for the
-  second vote—Codex never fills the first slot). It approves exactly the tree of `HEAD`: every open finding is settled, nothing
-  new blocks, every changed file was read whole, and it names no material gap.
-- The other approval is also present on this very tree (whole blind approval, or the other CLI family's eligible delta vote).
-  A waiver of `second_family_missing` or `partial_review` does not complete a delta pair.
-- That family already has an eligible blind review of this work that read every changed file, began from the same merge base
-  as the change does now, left nothing material unchecked, did not say `redesign_required`, and finished before the delta run
-  began. Its latest one counts, and no older one takes its place.
-- Since that family's latest blind review at most 400 lines of production or risk-ruled files (such as CI, manifests,
-  `SKILL.md`, and whatever `high_risk_paths` of the target branch names) have changed, with no binary file among those counted
-  paths and no submodule change. Ordinary docs and tests that neither a risk rule nor `high_risk_paths` names are not counted.
+- The run is one of Claude Code (`tool_exact`) or of Codex (`shell_heuristic`), and never of the host. It approves exactly the
+  tree of `HEAD`: every open finding is settled, nothing new blocks, every changed file was read whole, and there is no gap, neither
+  a material one that it names nor a file that the snapshot could not show.
+- The latest blind review of its own family read every changed file, began from the merge base that the change has now, and ended
+  before the delta run began. What it found or left open plays no part, and no older one takes its place. That of a merged
+  lane does not count: nobody has read blind what the lanes are together.
+- No run of any mode or family has said `redesign_required` since that blind review began, or ever of its very tree. What became
+  of that finding changes nothing: the new approach has to be read blind.
+- **`routine`:** its family wrote no part of the change. Then it is the whole vote.
+- **`high`:** the other vote is there on this very tree, as a blind approval of the whole change or as the delta run of the other
+  CLI family. Claude gives the first one and Codex the second. No waiver completes such a pair.
 
-**Two delta runs, and no blind one of the final tree,** do only after a small rework: at most 10 of these lines since the blind
-review of each of the two. With more, one of the votes has to be a fresh blind review of the whole change. When a blind review
-has said `redesign_required` since the older of those two, or two states of the work had findings that block, that has to be
-one by the CLI, of Claude or of Codex, and the critic of the host does not do for it.
+`verify` then notes `first_vote: delta run …, after the blind review …` or `second_vote: …`, and `ship` records the receipts. A
+blind approval of the same tree counts ahead of a delta run.
 
-`verify` then notes `first_vote: delta run …, N production lines after the blind review …` and/or `second_vote: delta run …`,
-and `ship` records both receipts. Once one family's delta has closed open findings, the second CLI family may still run
-`--delta` to recheck those findings when it has an eligible span and no settling vote on this tree yet. When any condition is
-missing, `verify` keeps holding with `review_missing` or `second_family_missing`, and a fresh blind review is required. When a
-blind run of a family has approved the tree too, that ordinary blind vote counts ahead of a delta.
+`review --delta` also runs when nothing was ever found, as after a fix for a gate alone, while it can still give a vote that is
+missing. Without that, and with nothing open, it is refused (`nothing_to_recheck`). One that left a gap or was refused by the
+model is no vote, and a blind one is next; one that timed out may be repeated. `next_actions` names the right `mode`.
 
 A delta run and a blind one may go on at the same time for one tree. A second one of the same kind is refused with
 `active_review_in_flight`.
-
-### On routine risk: one, after a small fix
-
-On `routine` risk one clean CLI delta run, of Claude Code or of Codex, is the whole vote when all of this holds:
-
-- Its family wrote no part of the change. An author's delta run approves nothing, also when nobody else can be asked.
-- It meets the conditions above for a delta vote: the same tree, every changed file read, nothing open, no material gap, and an
-  eligible blind review of its own family to build on.
-- At most 10 of the lines that are counted above have changed since that blind review, with no binary file or submodule change
-  anywhere in the diff since that review. What is binary shows in the file itself, whatever `.gitattributes` says of it.
-- No review of any mode has ever said `redesign_required` of this work. A later look at the same tree does not take that back.
-- Only one state of the work was held: by findings that block, or by a delta run that left an old one `open`.
-
-Otherwise, and for every delta run of the host, a fresh blind review is needed. `next_actions` asks for the run with
-`mode: "delta"` where it can be the vote, and for a blind one where it cannot, also after a delta run that left a gap.
 
 ## The critic of the host
 
@@ -196,8 +175,8 @@ Whose word it is counts as well:
 - **Two families have to be right about the code of now, each of them.** When a later commit takes back what one of the two
   called `fixed`, the finding is open again, also when the other one has looked since.
 - **An unsound run closes nothing serious.** That is one with a `material: true` in `not_checked`: the CLI warns with
-  `REVIEW_UNSOUND`, and the run gives no approval to build on either. When a file is listed as not readable, that keeps only
-  the `critical` and `high` findings in this very file open, and no others. What such a run finds itself counts.
+  `REVIEW_UNSOUND`. When a file is listed as not readable, that keeps only the `critical` and `high` findings in this very file
+  open, and no others. What such a run finds itself counts.
 - A model that speaks for no named family (`other`) closes nothing, not even what such a one has found: two of them need not
   be the same model.
 - These rules are for delta runs since they came in. What an older run has closed stays closed, and the older ones go on

@@ -157,7 +157,7 @@ npm test
 
 These do not see one another, and may run at the same time on one commit:
 
-- one blind `review` by the CLI, in the background, and after findings one `--delta` run beside it;
+- one `review` of each CLI family, in the background: blind, or `--delta` once it has read the change blind;
 - one export for the critic, and the critic on it;
 - a gate on the merge, which works in a clone.
 

@@ -543,7 +543,9 @@ class Votes(unittest.TestCase):
 
 
 class Delta(unittest.TestCase):
-    """A delta run in the place of the first vote on high risk: little was reworked since a blind run, and the host has looked blindly."""
+    """A delta run in the place of the first vote on high risk: a blind run has read the change before, and the host has looked blindly."""
+
+    KNOWN = {"floor": HIGH, "gates": {"unit": UNIT}}
 
     def reworked(self, anchor=None, delta=None, host=None):
         """What a blind run has found in tree 1 is settled in tree 2, by a delta run beside the host. (history, blind review, delta review)"""
@@ -555,11 +557,8 @@ class Delta(unittest.TestCase):
         history.gate(subject(2))
         return history, first, run
 
-    def known(self, anchor, lines=12, **more):
-        return dict({"floor": HIGH, "gates": {"unit": UNIT}, "delta_spans": {"claude": (anchor["id"], lines)}}, **more)
-
-    def held(self, history, anchor, lines=12, about=None, **more):
-        return holds(history, about or subject(2), **self.known(anchor, lines, **more))
+    def held(self, history, about=None, **more):
+        return holds(history, about or subject(2), **dict(self.KNOWN, **more))
 
     def without_host(self, **more):
         """The same, and nobody of a second family has looked."""
@@ -569,23 +568,15 @@ class Delta(unittest.TestCase):
 
     def test_with_a_blind_approval_of_the_host_it_is_enough(self):
         history, first, run = self.reworked()
-        found = evaluate(situation(history, subject(2), **self.known(first)))
+        found = evaluate(situation(history, subject(2), **self.KNOWN))
         self.assertEqual((found.risk, found.holds), ("high", []))
-        self.assertIn("first_vote: delta run %s, 12 production lines after the blind review %s" % (run["body"]["run_id"], first["id"]), found.notes)
+        self.assertIn("first_vote: delta run %s, after the blind review %s" % (run["body"]["run_id"], first["id"]), found.notes)
         self.assertFalse([note for note in found.notes if note.startswith("second_vote: ")], "the host has looked blindly")
-        line = policy.Lineage(situation(history, subject(2), **self.known(first)))
+        line = policy.Lineage(situation(history, subject(2), **self.KNOWN))
         self.assertEqual((line.votes("high"), line.settling_votes("claude")), ((run, history.receipts[-2]), [run]))
         self.assertNotIn(run, line.approvals() + line.first_votes("high"), "it approves nothing by itself")
         self.assertNotIn(run, line.second_votes("gemini"))
         self.assertTrue(line.is_settled("high"))
-
-    def test_how_much_may_have_changed(self):
-        history, first, _ = self.reworked()
-        for lines, expected in ((0, []), (400, []), (401, ["review_missing"])):
-            self.assertEqual(self.held(history, first, lines), expected, lines)
-        self.assertEqual(self.held(history, first, delta_spans={}), ["review_missing"], "nobody can count it")
-        self.assertEqual(self.held(history, first, delta_spans={"claude": ("r-" + "f" * 16, 1)}), ["review_missing"], "it was counted from another review")
-        self.assertEqual(self.held(history, first, delta_spans={"openai": (first["id"], 1)}), ["review_missing"], "or for another family")
 
     def test_what_the_delta_run_has_to_be(self):
         for delta, fits in (
@@ -594,124 +585,106 @@ class Delta(unittest.TestCase):
             ({"read_evidence": "shell_heuristic"}, False), ({"read_evidence": "none"}, False), ({"reviewed_from": oid(900)}, False),
             ({"outcome": "changes_requested"}, False), ({"outcome": "invalid"}, False), ({"mode": "guided"}, False),
         ):
-            history, first, _ = self.reworked(delta=delta)
-            self.assertEqual("review_missing" not in self.held(history, first), fits, delta)
-        history, first, _ = self.reworked()
-        self.assertIn("review_missing", self.held(history, first, about=subject(3)), "it is about the tree that it saw")
+            self.assertEqual("review_missing" not in self.held(self.reworked(delta=delta)[0]), fits, delta)
+        self.assertIn("review_missing", self.held(self.reworked()[0], about=subject(3)), "it is about the tree that it saw")
 
     def test_what_it_builds_on(self):
         for anchor, fits in (
             ({}, True), ({"outcome": "approved", "findings": []}, True), ({"not_checkable": ("logo.png",)}, True), ({"outcome": "redesign_required"}, False),
             ({"outcome": "invalid"}, False), ({"outcome": "timeout"}, False), ({"unread": ("src/a.py",)}, False), ({"mode": "delta"}, False),
             ({"mode": "guided"}, False), ({"source": "host"}, False), ({"read_evidence": "shell_heuristic"}, False), ({"reviewed_from": oid(900)}, False),
-            ({"not_checked": (gap("the tone", material=False),)}, True), ({"not_checked": (gap("the schema"),)}, False), ({"not_checkable": ("src/a.py",)}, False),
+            ({"not_checked": (gap("the tone", material=False),)}, True), ({"not_checked": (gap("the schema"),)}, True), ({"not_checkable": ("src/a.py",)}, True),
         ):
             history, first, _ = self.reworked(anchor=anchor)
             line = policy.Lineage(situation(history, subject(2)))
             self.assertEqual([line.blind_anchor(family) for family in ("claude", "openai", "gemini", None)], [first if fits else None, None, None, None], anchor)
-            self.assertEqual(self.held(history, first), [] if fits else ["review_missing"], anchor)
+            self.assertEqual(self.held(history), [] if fits else ["review_missing"], anchor)
 
     def test_a_redesign_leaves_nothing_to_build_on(self):
-        """Also when an older review is there: what that one has seen was given up."""
-        def settled(*runs):
-            """These blind reviews, all their findings settled in tree 2, and the host beside that."""
-            history, started = History(), {}
-            for tree, outcome in runs:
-                started[tree] = history.start(subject(tree)), outcome
-            uids, made = [], {}
-            for tree in sorted(started, reverse=True):  # the order in which they come back is not that in which they began
-                run, outcome = started[tree]
-                made[tree] = history.review(subject(tree), run_id=run["id"], outcome=outcome, findings=[finding()])
-                uids.append(made[tree]["body"]["finding_index"][0]["uid"])
-            history.review(subject(2), mode="delta", dispositions=dict.fromkeys(uids, "fixed"))
-            history.review(subject(2), source="host")
-            history.gate(subject(2))
-            return history, made
-
-        history, made = settled((1, "changes_requested"), (3, "redesign_required"))
-        self.assertEqual(self.held(history, made[1]), ["review_missing"])
-        self.assertEqual(self.held(history, made[3]), ["review_missing"])
-        for vote in ({}, {"family": "openai", "read_evidence": "shell_heuristic"}):
-            history, made = settled((3, "redesign_required"), (1, "changes_requested"))
-            line = policy.Lineage(situation(history, subject(2), **self.known(made[1])))
-            self.assertEqual(line.blind_anchor("claude"), made[1], "the later one, by when it began")
-            self.assertEqual(self.held(history, made[1]), ["review_missing"], "a run of the CLI has to look at the new approach blindly, and not only the host")
+        """Also when the blind review that wanted it ended while a later one was under way: that one did not know of it."""
+        history = History()
+        runs = {tree: history.start(subject(tree))["id"] for tree in (3, 1)}
+        made = [history.review(subject(tree), run_id=runs[tree], outcome=outcome, findings=[finding()])
+                for tree, outcome in ((3, "redesign_required"), (1, "changes_requested"))]
+        history.review(subject(2), mode="delta", dispositions={review["body"]["finding_index"][0]["uid"]: "fixed" for review in made})
+        history.review(subject(2), source="host")
+        history.gate(subject(2))
+        for vote, expected in (({"mode": "guided"}, ["review_missing"]), (SecondDelta.CODEX, ["review_missing"]), ({}, [])):
             history.review(subject(2), **vote)
-            self.assertEqual(self.held(history, made[1]), [], vote)
+            self.assertEqual(self.held(history), expected, vote)
 
     def test_an_older_blind_run_does_not_stand_in_for_the_latest(self):
         """That one began from another merge base or wants a redesign. The one before it would fit, and does not know what it has seen."""
         for more in ({"about": subject(3, base=200)}, {"about": subject(3, base=200), "outcome": "redesign_required"},
                      {"about": subject(3), "outcome": "redesign_required"}):
-            history, first, _ = self.reworked()
-            self.assertEqual(self.held(history, first), [])
+            history, _, _ = self.reworked()
+            self.assertEqual(self.held(history), [])
             history.review(**more)
             self.assertIsNone(policy.Lineage(situation(history, subject(2))).blind_anchor("claude"), more)
-            self.assertEqual(self.held(history, first), ["review_missing"], more)
+            self.assertEqual(self.held(history), ["review_missing"], more)
 
     def test_a_delta_run_that_was_only_asked_about_the_old_findings(self):
         """As all were before v1.1. It settles these, and nobody has asked it for a word on the rest."""
         for given in ({}, {"index.json": "0" * 64}, None):
-            history, first, run = self.reworked()
+            history, _, run = self.reworked()
             [started] = [r for r in history.receipts if r["id"] == run["body"]["run_id"]]
             started["body"].pop("input_sha256")
             started["body"].update({} if given is None else {"input_sha256": given})
-            self.assertEqual(self.held(history, first), ["review_missing"], given)
-            line = policy.Lineage(situation(history, subject(2), **self.known(first)))
+            self.assertEqual(self.held(history), ["review_missing"], given)
+            line = policy.Lineage(situation(history, subject(2), **self.KNOWN))
             self.assertEqual((line.open_findings(), line.settling_votes("claude")), ([], []), given)
 
     def test_a_merge_base_that_has_moved(self):
-        history, first, _ = self.reworked()
-        self.assertIn("review_missing", self.held(history, first, about=subject(2, base=200)))
+        history, _, _ = self.reworked()
+        self.assertIn("review_missing", self.held(history, about=subject(2, base=200)))
         self.assertIsNone(policy.Lineage(situation(history, subject(2, base=200))).blind_anchor("claude"))
-        self.assertEqual(self.held(history, first, about=subject(2, tip=150)), ["gates_missing"], "a target that has moved alone is for the gates")
+        self.assertEqual(self.held(history, about=subject(2, tip=150)), ["gates_missing"], "a target that has moved alone is for the gates")
 
     def test_a_second_family_has_to_be_there(self):
-        history, first, _ = self.without_host()
-        self.assertEqual(self.held(history, first), ["review_missing", "second_family_missing"])
+        history, _, _ = self.without_host()
+        self.assertEqual(self.held(history), ["review_missing", "second_family_missing"])
         history.waive(subject(2), "second_family_missing")
-        self.assertEqual(self.held(history, first), ["review_missing"], "the user let the second vote go, and not both")
+        self.assertEqual(self.held(history), ["review_missing"], "the user let the second vote go, and not both")
         for host, expected in (
             ({"mode": "delta"}, ["review_missing", "second_family_missing"]), ({"family": "claude"}, ["review_missing", "second_family_missing"]),
             ({"outcome": "invalid"}, ["review_missing", "second_family_missing"]), ({"family": "openai"}, []),
             ({"not_checkable": ("schema.bin",)}, ["coverage_gap"]),
             ({"not_checked": (gap("the schema"),)}, []),
         ):
-            history, first, _ = self.reworked(host=host)
-            self.assertEqual(self.held(history, first), expected, host)
-        history, first, _ = self.reworked(host={"reviewed_from": oid(900)})
+            self.assertEqual(self.held(self.reworked(host=host)[0]), expected, host)
+        history, _, _ = self.reworked(host={"reviewed_from": oid(900)})
         history.waive(subject(2), "partial_review")
-        self.assertEqual(self.held(history, first), ["review_missing"], "a part of the change is not enough here, whatever was waived")
+        self.assertEqual(self.held(history), ["review_missing"], "a part of the change is not enough here, whatever was waived")
 
     def test_it_hides_no_gap_of_a_blind_approval(self):
         history, _, run = self.reworked()
         blind = history.review(subject(2), not_checkable=("logo.png",))
-        found = evaluate(situation(history, subject(2), **self.known(blind, 0)))
+        found = evaluate(situation(history, subject(2), **self.KNOWN))
         self.assertEqual([(hold.code, hold.items) for hold in found.holds], [("coverage_gap", ("logo.png (binary)",))])
         self.assertFalse([note for note in found.notes if note.startswith("first_vote: ")])
-        line = policy.Lineage(situation(history, subject(2), **self.known(blind, 0)))
+        line = policy.Lineage(situation(history, subject(2), **self.KNOWN))
         self.assertEqual((line.first_votes("high"), line.votes("high")[0], line.settling_votes("claude")), ([blind], blind, []))
         settled = dict.fromkeys((entry["uid"] for entry in run["body"]["report"]["prior_dispositions"]), "fixed")
         again = history.review(subject(2), mode="delta", dispositions=settled)
-        line = policy.Lineage(situation(history, subject(2), **self.known(blind, 0)))
+        line = policy.Lineage(situation(history, subject(2), **self.KNOWN))
         self.assertEqual((line.votes("high")[0], line.settling_votes("claude")), (blind, [again]), "nor does one that builds on it")
-        self.assertEqual(self.held(history, blind, 0), ["coverage_gap"])
+        self.assertEqual(self.held(history), ["coverage_gap"])
 
     def test_a_blind_run_that_ended_after_it_began_is_none_to_build_on(self):
-        """One of the final tree that does not say what it wants would make any rework before the delta run a small one."""
-        history, first, _ = self.reworked()
-        self.assertEqual(self.held(history, first, 401), ["review_missing"])
-        later = history.review(subject(2), outcome="changes_requested")
-        self.assertEqual(self.held(history, later, 0), ["review_missing"])
+        """One of the final tree that does not say what it wants takes back the vote of the delta run before it."""
+        history, _, _ = self.reworked()
+        self.assertEqual(self.held(history), [])
+        history.review(subject(2), outcome="changes_requested")
+        self.assertEqual(self.held(history), ["review_missing"])
 
     def test_a_part_that_the_user_let_go_hides_no_gap_of_the_whole(self):
         """The host has looked twice: at all of the change, but for a binary, and at a part of it without a gap. The delta run counts
         beside the first one alone, so that is the vote whose gaps hold, and the one that a delivery names."""
-        history, first, run = self.without_host()
+        history, _, run = self.without_host()
         whole = history.review(subject(2), source="host", not_checkable=("schema.bin",))
         history.review(subject(2), source="host", reviewed_from=oid(900))
         history.waive(subject(2), "partial_review")
-        now = situation(history, subject(2), **self.known(first))
+        now = situation(history, subject(2), **self.KNOWN)
         self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", ("schema.bin (binary)",))])
         history.waive(subject(2), "coverage_gap", gaps=["schema.bin (binary)"])
         self.assertEqual(evaluate(now).holds, [])
@@ -723,39 +696,16 @@ class Delta(unittest.TestCase):
         history, _, _ = self.reworked()
         later = history.review(subject(3), outcome="changes_requested", findings=[finding("F2")])
         uid = later["body"]["finding_index"][0]["uid"]
-        self.assertEqual(self.held(history, later), ["open_blocking", "review_missing", "second_family_missing"])
+        self.assertEqual(self.held(history), ["open_blocking", "review_missing", "second_family_missing"])
         history.review(subject(2), source="host")
-        self.assertEqual(self.held(history, later), ["open_blocking", "review_missing"])
+        self.assertEqual(self.held(history), ["open_blocking", "review_missing"])
         history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
-        self.assertEqual(self.held(history, later), ["review_missing"], "after a second round the CLI has to look at the final tree blindly")
-        history.review(subject(2))
-        self.assertEqual(self.held(history, later), [])
+        self.assertEqual(self.held(history), [], "a second round takes nothing from it")
 
-    def test_a_routine_change_wants_a_blind_one_after_more_than_a_small_fix(self):
-        history, first, _ = self.without_host()
-        self.assertEqual(self.held(history, first, 10, floor=("routine", []), about=subject(2)), ["review_missing", "second_family_missing"], "high was said")
-        history, first, _ = self.without_host(anchor={"risk": "routine"})
-        for lines, expected in ((10, []), (11, ["review_missing"]), (12, ["review_missing"])):
-            self.assertEqual(self.held(history, first, lines, floor=("routine", [])), expected, lines)
-
-    def test_a_withdrawn_new_finding_on_a_delta_is_no_second_round(self):
-        history = History()
-        first = history.review(subject(1), risk="routine", outcome="changes_requested", findings=[finding("F1")])
-        other = history.review(subject(1), risk="routine", family="openai", read_evidence="shell_heuristic", model="gpt-6.3-astra")
-        uid1 = first["body"]["finding_index"][0]["uid"]
-        delta = history.review(subject(2), risk="routine", mode="delta", outcome="changes_requested",
-                               findings=[finding("F2", severity="high")], dispositions={uid1: "fixed"})
-        uid2 = delta["body"]["finding_index"][0]["uid"]
-        spans = {"claude": (first["id"], 2), "openai": (other["id"], 2)}
-        self.assertEqual(policy.Lineage(situation(history, subject(2), floor=("routine", []), gates={"unit": UNIT}, delta_spans=spans))._rounds(), 2)
-        history.dispute(subject(2), [uid2], family="claude")
-        history.dispute(subject(2), [uid2], family="gemini")
-        history.review(subject(2), risk="routine", mode="delta", family="openai", read_evidence="shell_heuristic",
-                       model="gpt-6.3-astra", dispositions={uid1: "fixed"})
-        history.gate(subject(2))
-        now = situation(history, subject(2), floor=("routine", []), gates={"unit": UNIT}, delta_spans=spans)
-        self.assertEqual(policy.Lineage(now)._rounds(), 1)
-        self.assertEqual(holds(history, subject(2), floor=("routine", []), gates={"unit": UNIT}, delta_spans=spans), [])
+    def test_a_routine_change_needs_nobody_beside_it(self):
+        routine = {"floor": ("routine", [])}
+        self.assertEqual(self.held(self.without_host()[0], **routine), ["review_missing", "second_family_missing"], "high was said")
+        self.assertEqual(self.held(self.without_host(anchor={"risk": "routine"})[0], **routine), [])
 
     def test_it_ends_the_hold_for_rework_too(self):
         history = History()
@@ -763,11 +713,9 @@ class Delta(unittest.TestCase):
         settled = {review["body"]["finding_index"][0]["uid"]: "fixed" for review in found}
         history.review(subject(9), mode="delta", dispositions=settled)
         history.gate(subject(9))
-        self.assertIn("rework_cap", self.held(history, found[-1], about=subject(9)))
+        self.assertIn("rework_cap", self.held(history, about=subject(9)))
         history.review(subject(9), source="host")
-        self.assertEqual(self.held(history, found[-1], about=subject(9)), ["review_missing", "rework_cap"], "not after so many rounds")
-        history.review(subject(9))
-        self.assertEqual(self.held(history, found[-1], about=subject(9)), [])
+        self.assertEqual(self.held(history, about=subject(9)), [], "also after so many rounds")
 
 
 class SecondDelta(unittest.TestCase):
@@ -798,64 +746,38 @@ class SecondDelta(unittest.TestCase):
         history.gate(subject(2))
         return history, anchors, votes
 
-    def known(self, anchors, lines=(10, 7), **more):
-        spans = {family: (anchor["id"], count) for family, anchor, count in zip(("claude", "openai"), anchors, lines)}
-        return dict({"floor": HIGH, "gates": {"unit": UNIT}, "delta_spans": spans}, **more)
+    def held(self, history, about=None):
+        return holds(history, about or subject(2), **Delta.KNOWN)
 
-    def held(self, history, anchors, lines=(10, 7), about=None, **more):
-        return holds(history, about or subject(2), **self.known(anchors, lines, **more))
-
-    def said(self, history, anchors):
+    def said(self, history):
         """(the votes, what is noted of them, the runs that a delivery names) of a change that nothing holds."""
-        now = situation(history, subject(2), **self.known(anchors))
+        now = situation(history, subject(2), **Delta.KNOWN)
         found, line = evaluate(now), policy.Lineage(now)
         self.assertEqual((found.risk, found.holds, line.is_settled("high")), ("high", [], True))
         return line.votes("high"), [note for note in found.notes if "_vote: " in note], ship._evidence_ids(now, "high")[0]
 
     def test_beside_a_blind_run_of_claude_code(self):
         history, anchors, (blind, delta) = self.reworked(ours=self.BLIND)
-        note = "second_vote: delta run %s, 7 production lines after the blind review %s" % (delta["body"]["run_id"], anchors[1]["id"])
-        self.assertEqual(self.said(history, anchors), ((blind, delta), [note], sorted([blind["id"], delta["id"]])))
-        line = policy.Lineage(situation(history, subject(2), **self.known(anchors)))
+        note = "second_vote: delta run %s, after the blind review %s" % (delta["body"]["run_id"], anchors[1]["id"])
+        self.assertEqual(self.said(history), ((blind, delta), [note], sorted([blind["id"], delta["id"]])))
+        line = policy.Lineage(situation(history, subject(2), **Delta.KNOWN))
         self.assertNotIn(delta, line.approvals() + line.second_votes("claude"), "it approves nothing by itself")
-        for lines, expected in (((401, 0), []), ((401, 400), []), ((0, 401), ["second_family_missing"])):
-            self.assertEqual(self.held(history, anchors, lines), expected, lines)
 
     def test_beside_its_delta_run(self):
         history, anchors, votes = self.reworked()
-        self.assertEqual(self.said(history, anchors), (votes, [
-            "first_vote: delta run %s, 10 production lines after the blind review %s" % (votes[0]["body"]["run_id"], anchors[0]["id"]),
-            "second_vote: delta run %s, 7 production lines after the blind review %s" % (votes[1]["body"]["run_id"], anchors[1]["id"]),
-        ], sorted(vote["id"] for vote in votes)))
-        for lines, expected in (((0, 0), []), ((10, 10), []), ((11, 0), self.BOTH), ((0, 11), self.BOTH), ((400, 400), self.BOTH), ((401, 0), self.BOTH)):
-            self.assertEqual(self.held(history, anchors, lines), expected, lines)
-        ours, theirs = (anchor["id"] for anchor in anchors)
-        for spans in ({}, {"claude": (ours, 1)}, {"openai": (theirs, 1)}, {"claude": (ours, 1), "openai": (ours, 1)}, {"claude": (theirs, 1), "openai": (theirs, 1)}):
-            self.assertEqual(self.held(history, anchors, delta_spans=spans), self.BOTH, "each builds on the blind review of its own family")
+        self.assertEqual(self.said(history), (votes, [
+            "%s: delta run %s, after the blind review %s" % (slot, vote["body"]["run_id"], anchor["id"])
+            for slot, vote, anchor in zip(("first_vote", "second_vote"), votes, anchors)], sorted(vote["id"] for vote in votes)))
 
-    def test_after_more_than_a_small_rework_one_of_the_two_has_to_be_blind(self):
-        """Whichever it is: that run then sees the final tree as something new."""
-        for blind in ({}, {"source": "host"}, self.CODEX):
-            history, anchors, _ = self.reworked()
-            self.assertEqual(self.held(history, anchors, (11, 11)), self.BOTH)
-            history.review(subject(2), **blind)
-            self.assertEqual(self.held(history, anchors, (11, 11)), [], blind)
-
-    def test_after_a_second_round_the_cli_has_to_look_blindly(self):
-        """However little has changed since the last one."""
-        for blind in ({}, self.CODEX):
-            history = History()
-            found = [history.review(subject(tree), outcome="changes_requested", findings=[finding()]) for tree in (1, 3)]
-            anchors = found[-1], self.codex(history, subject(3))
-            settled = {review["body"]["finding_index"][0]["uid"]: "fixed" for review in found}
-            history.review(subject(2), mode="delta", dispositions=settled)
-            self.codex(history, subject(2), mode="delta", dispositions=settled)
-            history.gate(subject(2))
-            self.assertEqual(self.held(history, anchors, (1, 1)), self.BOTH)
-            history.review(subject(2), source="host")
-            self.assertEqual(self.held(history, anchors, (1, 1)), ["review_missing"], "the host alone does not do for that")
-            history.review(subject(2), **blind)
-            self.assertEqual(self.held(history, anchors, (1, 1)), [], blind)
+    def test_a_second_blind_round_takes_nothing_from_them(self):
+        history = History()
+        found = [history.review(subject(tree), outcome="changes_requested", findings=[finding()]) for tree in (1, 3)]
+        self.codex(history, subject(3))
+        settled = {review["body"]["finding_index"][0]["uid"]: "fixed" for review in found}
+        history.review(subject(2), mode="delta", dispositions=settled)
+        self.codex(history, subject(2), mode="delta", dispositions=settled)
+        history.gate(subject(2))
+        self.assertEqual(self.held(history), [])
 
     def test_what_the_run_of_codex_has_to_be(self):
         for theirs, fits in (
@@ -865,13 +787,12 @@ class SecondDelta(unittest.TestCase):
             ({"reviewed_from": oid(900)}, False), ({"outcome": "changes_requested"}, False), ({"outcome": "invalid"}, False), ({"mode": "guided"}, False),
         ):
             for ours in ({}, self.BLIND):
-                history, anchors, _ = self.reworked(ours, theirs)
-                self.assertEqual("second_family_missing" not in self.held(history, anchors), fits, (ours, theirs))
+                self.assertEqual("second_family_missing" not in self.held(self.reworked(ours, theirs)[0]), fits, (ours, theirs))
         for ours in ({}, self.BLIND):
-            history, anchors, (_, delta) = self.reworked(ours)
-            self.assertIn("second_family_missing", self.held(history, anchors, about=subject(3)), "it is about the tree that it saw")
+            history, _, (_, delta) = self.reworked(ours)
+            self.assertIn("second_family_missing", self.held(history, subject(3)), "it is about the tree that it saw")
             next(run for run in history.receipts if run["id"] == delta["body"]["run_id"])["body"]["input_sha256"] = {}
-            self.assertIn("second_family_missing", self.held(history, anchors), "nobody has asked it for more than the old findings")
+            self.assertIn("second_family_missing", self.held(history), "nobody has asked it for more than the old findings")
 
     def test_what_it_builds_on(self):
         for anchor, fits in (
@@ -881,38 +802,35 @@ class SecondDelta(unittest.TestCase):
             ({"reviewed_from": oid(900)}, False),
         ):
             for ours, missing in (({}, self.BOTH), (self.BLIND, ["second_family_missing"])):
-                history, anchors, _ = self.reworked(ours, anchor=anchor)
-                self.assertEqual(self.held(history, anchors), [] if fits else missing, (ours, anchor))
+                self.assertEqual(self.held(self.reworked(ours, anchor=anchor)[0]), [] if fits else missing, (ours, anchor))
 
     def test_an_approach_that_nobody_has_seen_blindly(self):
-        """The host wanted another one after the older of the two blind reviews. Two delta runs would be all that has looked at it."""
+        """The host wanted another one of the very tree of both blind reviews. Two delta runs would be all that has looked at the new one."""
         wanted = {"source": "host", "outcome": "redesign_required", "findings": [finding("R1")]}
-        for at, expected in ((0, []), (1, self.BOTH), (2, self.BOTH)):
-            history, anchors, _ = self.reworked(besides=wanted, at=at)
-            self.assertEqual(self.held(history, anchors), expected, at)
+        for at in (0, 1, 2):
+            history, _, _ = self.reworked(besides=wanted, at=at)
+            self.assertEqual(self.held(history), self.BOTH, at)
         history.review(subject(2), source="host")
-        self.assertEqual(self.held(history, anchors), ["review_missing"], "that the host has seen it does not do")
+        self.assertEqual(self.held(history), ["review_missing"], "that the host has seen it does not do")
         history.review(subject(2))
-        self.assertEqual(self.held(history, anchors), [], "now Claude Code has")
-        history, anchors, _ = self.reworked(self.BLIND, besides=wanted)
-        self.assertEqual(self.held(history, anchors), [], "and beside that a delta run of Codex is enough")
-        for more in ({"mode": "guided"}, {"mode": "delta"}, {"outcome": "invalid"}, {"outcome": "changes_requested"}):
-            history, anchors, _ = self.reworked(besides=dict(wanted, **more))
-            self.assertEqual(self.held(history, anchors), [], more)
+        self.assertEqual(self.held(history), [], "now Claude Code has")
+        self.assertEqual(self.held(self.reworked(self.BLIND, besides=wanted)[0]), ["second_family_missing"], "nor does a delta run of Codex beside that")
+        for more, expected in (({"mode": "guided"}, self.BOTH), ({"mode": "delta"}, self.BOTH), ({"outcome": "invalid"}, []), ({"outcome": "changes_requested"}, [])):
+            self.assertEqual(self.held(self.reworked(besides=dict(wanted, **more))[0]), expected, more)
 
     def overlapping(self, at):
-        """The host begins to look at tree 1 before Claude Code and Codex do, and wants another approach after so many steps of these two:
-        each of them begins, and then each of them ends. In tree 2 a delta run of each settles it all. (history, both reviews of tree 1)"""
+        """The host begins to look at tree 3 before Claude Code and Codex look at tree 1, and wants another approach after so many steps of
+        these two: each of them begins, and then each of them ends. In tree 2 a delta run of each settles it all."""
         history, runs, made = History(), {}, {}
         looks = {"host": {"source": "host", "outcome": "redesign_required", "findings": [finding("R1")]},
                  "claude": {"outcome": "changes_requested", "findings": [finding()]}, "codex": self.CODEX}
 
         def begin(name):
             place = "openai:signed-in" if name == "codex" else "anthropic:signed-in"
-            runs[name] = history.start(subject(1), looks[name].get("source", "cli"), backend=name, destination=place)
+            runs[name] = history.start(subject(3 if name == "host" else 1), looks[name].get("source", "cli"), backend=name, destination=place)
 
         def end(name):
-            made[name] = history.review(subject(1), run_id=runs[name]["id"], **looks[name])
+            made[name] = history.review(runs[name]["subject"], run_id=runs[name]["id"], **looks[name])
 
         steps = [(begin, "claude"), (begin, "codex"), (end, "claude"), (end, "codex")]
         steps.insert(at, (end, "host"))
@@ -922,93 +840,90 @@ class SecondDelta(unittest.TestCase):
         history.review(subject(2), mode="delta", dispositions=settled)
         self.codex(history, subject(2), mode="delta", dispositions=settled)
         history.gate(subject(2))
-        return history, (made["claude"], made["codex"])
+        return history
 
     def test_another_approach_that_was_wanted_while_the_others_looked(self):
         """The host has begun before both of them, so what counts is when it said so: neither of the two knew of that."""
         for at, expected in ((0, []), (1, self.BOTH), (2, self.BOTH), (3, self.BOTH), (4, self.BOTH)):
-            history, anchors = self.overlapping(at)
-            self.assertEqual(self.held(history, anchors), expected, at)
+            history = self.overlapping(at)
+            self.assertEqual(self.held(history), expected, at)
         history.review(subject(2), source="host")
-        self.assertEqual(self.held(history, anchors), ["review_missing"])
+        self.assertEqual(self.held(history), ["review_missing"])
         history.review(subject(2))
-        self.assertEqual(self.held(history, anchors), [], "now Claude Code has seen the new one blindly")
+        self.assertEqual(self.held(history), [], "now Claude Code has seen the new one blindly")
 
     def test_no_waiver_makes_the_pair_complete(self):
         for alone in ({"theirs": {"mode": "guided"}}, {"ours": {"mode": "guided"}}):
-            history, anchors, _ = self.reworked(**alone)
-            self.assertEqual(self.held(history, anchors), self.BOTH, alone)
+            history, _, _ = self.reworked(**alone)
+            self.assertEqual(self.held(history), self.BOTH, alone)
             history.waive(subject(2), "second_family_missing")
-            self.assertEqual(self.held(history, anchors), ["review_missing"], "the user let the second vote go, and not both")
-        history, anchors, _ = self.reworked(dict(self.BLIND, reviewed_from=oid(900)))
-        self.assertEqual(self.held(history, anchors), ["partial_review", *self.BOTH])
+            self.assertEqual(self.held(history), ["review_missing"], "the user let the second vote go, and not both")
+        history, _, _ = self.reworked(dict(self.BLIND, reviewed_from=oid(900)))
+        self.assertEqual(self.held(history), ["partial_review", *self.BOTH])
         history.waive(subject(2), "partial_review")
-        self.assertEqual(self.held(history, anchors), ["second_family_missing"], "beside a delta run a part of the change is not enough")
+        self.assertEqual(self.held(history), ["second_family_missing"], "beside a delta run a part of the change is not enough")
         # Nor does one break a pair that needs none.
-        history, anchors, votes = self.reworked()
+        history, _, votes = self.reworked()
         history.review(subject(2), source="host", reviewed_from=oid(900))
-        self.assertEqual(self.held(history, anchors), [])
+        self.assertEqual(self.held(history), [])
         history.waive(subject(2), "partial_review")
-        self.assertEqual(self.said(history, anchors)[0], votes)
+        self.assertEqual(self.said(history)[0], votes)
 
     def test_it_hides_no_gap_of_a_blind_approval(self):
         told = {"not_checkable": ("schema.bin",)}
         for ours in ({}, self.BLIND):
             for by_codex in (True, False):
-                history, anchors, votes = self.reworked(ours)
+                history, _, votes = self.reworked(ours)
                 blind = self.codex(history, subject(2), **told) if by_codex else history.review(subject(2), source="host", **told)
-                now = situation(history, subject(2), **self.known([anchors[0], blind if by_codex else anchors[1]]))
+                now = situation(history, subject(2), **Delta.KNOWN)
                 self.assertEqual([(hold.code, hold.items) for hold in evaluate(now).holds], [("coverage_gap", ("schema.bin (binary)",))], (ours, by_codex))
                 line = policy.Lineage(now)
                 self.assertEqual((line.votes("high"), line.settling_votes("openai")), ((votes[0], blind), [] if by_codex else [votes[1]]))
-        history, anchors, _ = self.reworked(dict(self.BLIND, **told))
-        self.assertEqual(self.held(history, anchors), ["coverage_gap"], "nor that of the first vote")
+        self.assertEqual(self.held(self.reworked(dict(self.BLIND, **told))[0]), ["coverage_gap"], "nor that of the first vote")
 
     def test_it_is_never_the_first_vote(self):
         """What Codex has read nobody knows for certain, and what the host has read neither."""
-        history, anchors, _ = self.reworked({"mode": "guided"})
-        self.assertEqual(self.held(history, anchors), self.BOTH)
+        history, _, _ = self.reworked({"mode": "guided"})
+        self.assertEqual(self.held(history), self.BOTH)
         history.review(subject(2), source="host")
-        self.assertEqual(self.held(history, anchors), ["review_missing"])
+        self.assertEqual(self.held(history), ["review_missing"])
         history.review(subject(2))
-        self.assertEqual(self.held(history, anchors), [])
+        self.assertEqual(self.held(history), [])
 
     def test_who_has_taken_back_the_consent_has_taken_the_vote(self):
         for ours, missing in (({}, self.BOTH), (self.BLIND, ["second_family_missing"])):
-            history, anchors, _ = self.reworked(ours)
-            self.assertEqual(self.held(history, anchors), [], "nobody has to give one")
+            history, _, _ = self.reworked(ours)
+            self.assertEqual(self.held(history), [], "nobody has to give one")
             for action, place, expected in (("granted", "openai:signed-in", []), ("revoked", "openai:signed-in", missing), ("granted", "openai:api", []),
                                             ("revoked", "openai:api", missing)):
                 history.consent(action, backend="codex", destination=place)
-                self.assertEqual(self.held(history, anchors), expected, (ours, action, place))
+                self.assertEqual(self.held(history), expected, (ours, action, place))
 
     def test_it_ends_with_the_next_finding_elsewhere(self):
-        history, anchors, _ = self.reworked(self.BLIND)
+        history, _, _ = self.reworked(self.BLIND)
         later = history.review(subject(3), outcome="changes_requested", findings=[finding("F2")])
         settled = {later["body"]["finding_index"][0]["uid"]: "fixed"}
         history.review(subject(2), mode="delta", dispositions=settled)
         history.review(subject(2))
-        self.assertEqual(self.held(history, anchors), ["second_family_missing"])
+        self.assertEqual(self.held(history), ["second_family_missing"])
         self.codex(history, subject(2), mode="delta", dispositions=settled)
-        self.assertEqual(self.held(history, anchors), [])
+        self.assertEqual(self.held(history), [])
 
     def test_it_ends_the_hold_for_rework_too(self):
         history = History()
-        theirs = self.codex(history, subject(1))
+        self.codex(history, subject(1))
         found = [history.review(subject(tree), outcome="changes_requested", findings=[finding()]) for tree in (1, 2, 3, 4)]
         settled = {review["body"]["finding_index"][0]["uid"]: "fixed" for review in found}
         history.review(subject(9), mode="delta", dispositions=settled)
         history.gate(subject(9))
-        self.assertIn("rework_cap", self.held(history, (found[-1], theirs), about=subject(9)))
+        self.assertIn("rework_cap", self.held(history, subject(9)))
         self.codex(history, subject(9), mode="delta", dispositions=settled)
-        self.assertEqual(self.held(history, (found[-1], theirs), about=subject(9)), [*self.BOTH, "rework_cap"], "two delta runs do not do after so many rounds")
-        history.review(subject(9))
-        self.assertEqual(self.held(history, (found[-1], theirs), about=subject(9)), [])
+        self.assertEqual(self.held(history, subject(9)), [], "also after so many rounds")
 
-    def asked(self, history, anchors, backend, source="cli", lines=(10, 7), **more):
+    def asked(self, history, backend, source="cli", **more):
         """The findings that a delta run gets, or None when it is refused."""
         try:
-            return [row["uid"] for row in policy.to_recheck(situation(history, subject(2), **self.known(anchors, lines, **more)), source, backend)]
+            return [row["uid"] for row in policy.to_recheck(situation(history, subject(2), **dict(Delta.KNOWN, **more)), source, backend)]
         except policy.SwarmError as error:
             self.assertEqual(error.code, "nothing_to_recheck")
             return None
@@ -1017,79 +932,81 @@ class SecondDelta(unittest.TestCase):
         for alone, first, second in (({"theirs": {"mode": "guided"}}, "claude", "codex"), ({"ours": {"mode": "guided"}}, "codex", "claude")):
             history, anchors, _ = self.reworked(**alone)
             uid = anchors[0]["body"]["finding_index"][0]["uid"]
-            self.assertNotIn("open_blocking", self.held(history, anchors))
-            self.assertEqual((self.asked(history, anchors, first), self.asked(history, anchors, second)), (None, [uid]), "the first one has given its vote")
-            for more in ({"backend": None}, {"source": "host"}, {"lines": (401, 401)}, {"delta_spans": {}}, {"floor": ("routine", [])}):
-                self.assertIsNone(self.asked(history, anchors, **dict({"backend": second}, **more)), more)
+            self.assertNotIn("open_blocking", self.held(history))
+            self.assertEqual((self.asked(history, first), self.asked(history, second)), (None, [uid]), "the first one has given its vote")
+            for more in ({"backend": None}, {"source": "host"}, {"floor": ("routine", [])}):
+                self.assertIsNone(self.asked(history, **dict({"backend": second}, **more)), more)
 
     def test_what_the_second_delta_run_says_to_that(self):
         history, anchors, _ = self.reworked(theirs={"mode": "guided"})
         uid = anchors[0]["body"]["finding_index"][0]["uid"]
         self.codex(history, subject(2), mode="delta", dispositions={uid: "fixed"}, not_checked=(gap("the schema"),))
-        self.assertEqual((self.held(history, anchors), self.asked(history, anchors, "codex")), (self.BOTH, [uid]), "with a gap it is no vote, so it may look again")
+        self.assertEqual((self.held(history), self.asked(history, "codex")), (self.BOTH, None), "with a gap it is no vote, and a blind run is next")
         self.codex(history, subject(2), mode="delta", outcome="changes_requested", dispositions={uid: "open"})
-        self.assertIn("open_blocking", self.held(history, anchors), "the last word counts")
-        self.assertEqual([self.asked(history, anchors, backend) for backend in ("claude", "codex")], [[uid], [uid]])
+        self.assertIn("open_blocking", self.held(history), "the last word counts")
+        self.assertEqual([self.asked(history, backend) for backend in ("claude", "codex")], [[uid], [uid]], "what is open may always be settled")
         self.codex(history, subject(2), mode="delta", dispositions={uid: "fixed"})
-        self.assertEqual((self.held(history, anchors), self.asked(history, anchors, "codex")), ([], None))
+        self.assertEqual((self.held(history), self.asked(history, "codex")), ([], None))
 
     def test_no_run_is_paid_for_where_the_blind_review_may_not_be_built_on(self):
         """The user has taken Codex back since then."""
         history, anchors, _ = self.reworked(theirs={"mode": "guided"})
         uid = anchors[0]["body"]["finding_index"][0]["uid"]
-        self.assertEqual(self.asked(history, anchors, "codex"), [uid])
+        self.assertEqual(self.asked(history, "codex"), [uid])
         for action, expected in (("revoked", None), ("granted", [uid])):
             history.consent(action, backend="codex", destination="openai:signed-in")
-            self.assertEqual(self.asked(history, anchors, "codex"), expected, action)
+            self.assertEqual(self.asked(history, "codex"), expected, action)
 
     def test_no_run_is_paid_for_where_a_blind_one_has_the_place(self):
         with_gap = {"not_checked": (gap("the schema"),)}  # such a delta run settles what was found, and is no vote
         for ours, theirs, host, held, claude, codex in (
             (self.BLIND, {}, False, [], False, False), ({}, {"mode": "guided"}, True, [], False, False), ({}, {}, False, [], False, False),
-            (self.BLIND, with_gap, False, ["second_family_missing"], False, True), ({"mode": "guided"}, with_gap, True, ["review_missing"], True, False),
+            (self.BLIND, with_gap, False, ["second_family_missing"], False, False), ({"mode": "guided"}, with_gap, True, ["review_missing"], True, False),
         ):
             history, anchors, _ = self.reworked(ours, theirs)
             if host:
                 history.review(subject(2), source="host")
             uid = anchors[0]["body"]["finding_index"][0]["uid"]
-            self.assertEqual(self.held(history, anchors), held, (ours, theirs, host))
+            self.assertEqual(self.held(history), held, (ours, theirs, host))
             for backend, is_asked in (("claude", claude), ("codex", codex)):
-                self.assertEqual(self.asked(history, anchors, backend), [uid] if is_asked else None, (ours, theirs, host, backend))
+                self.assertEqual(self.asked(history, backend), [uid] if is_asked else None, (ours, theirs, host, backend))
 
     def test_a_part_that_the_user_let_go_does_not_have_the_place(self):
         """Claude Code has seen a part of tree 2, and then all of tree 3, from which the work went back. Beside the delta run of Codex that
         part does not do, so a delta run of Claude Code can still complete the pair."""
-        history, (first, theirs), _ = self.reworked({"mode": "guided"})
+        history, (first, _), _ = self.reworked({"mode": "guided"})
         history.review(subject(2), reviewed_from=oid(900))
-        anchors, uid = (history.review(subject(3)), theirs), first["body"]["finding_index"][0]["uid"]
+        history.review(subject(3))
+        uid = first["body"]["finding_index"][0]["uid"]
         history.waive(subject(2), "partial_review")
-        self.assertEqual((self.held(history, anchors), self.asked(history, anchors, "claude")), (["second_family_missing"], [uid]))
+        self.assertEqual((self.held(history), self.asked(history, "claude")), (["second_family_missing"], [uid]))
         history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
-        self.assertEqual((self.held(history, anchors), self.asked(history, anchors, "claude")), ([], None))
+        self.assertEqual((self.held(history), self.asked(history, "claude")), ([], None))
 
     def test_where_nothing_was_ever_found_or_the_user_let_it_go(self):
+        """Each of them still has its vote to give, and nothing to settle."""
         history = History()
-        anchors = history.review(subject(1)), self.codex(history, subject(1))
-        self.assertEqual([self.asked(history, anchors, backend) for backend in ("claude", "codex")], [None, None])
-        history = History()
-        anchors = history.review(subject(1), outcome="changes_requested", findings=[finding()]), self.codex(history, subject(1))
-        uid = anchors[0]["body"]["finding_index"][0]["uid"]
-        self.assertEqual(self.asked(history, anchors, "codex"), [uid], "it is open")
+        history.review(subject(1))
+        self.codex(history, subject(1))
+        self.assertEqual([self.asked(history, backend) for backend in ("claude", "codex")], [[], []])
+        uid = history.review(subject(1), outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        self.assertEqual(self.asked(history, "codex"), [uid], "it is open")
         history.waive(subject(2), "open_blocking", uids=[uid])
-        self.assertIsNone(self.asked(history, anchors, "codex"), "nobody has to settle it any more")
+        self.assertEqual(self.asked(history, "codex"), [], "nobody has to settle it any more")
 
     def test_a_run_beside_it_is_worth_its_price(self):
         """The host is off, and Codex by now too. Its vote is there all the same, so another run can complete the pair."""
-        history, anchors, _ = self.reworked({"mode": "guided"})
-        off = {"host_family": None, "codex_enabled": False}
-        self.assertEqual(prelaunch(situation(history, subject(2), **self.known(anchors, **off)), "cli", backend="claude"), "high")
+        off = dict(Delta.KNOWN, host_family=None, codex_enabled=False)
+        history, _, _ = self.reworked({"mode": "guided"})
+        self.assertEqual(prelaunch(situation(history, subject(2), **off), "cli", backend="claude"), "high")
+        history, _, _ = self.reworked({"mode": "guided"}, {"mode": "guided"})
         with self.assertRaises(policy.SwarmError) as caught:
-            prelaunch(situation(history, subject(2), **self.known(anchors, (0, 401), **off)), "cli", backend="claude")
+            prelaunch(situation(history, subject(2), **off), "cli", backend="claude")
         self.assertEqual(caught.exception.code, "independent_reviewer_unavailable")
 
 
 class RoutineDelta(unittest.TestCase):
-    """On routine risk one delta run approves a small fix alone, when its family wrote no part of the change and has looked at it blindly."""
+    """On routine risk one delta run approves a change alone, when its family wrote no part of it and has looked at it blindly before."""
 
     def setUp(self):
         self.history = History(is_strict=True)
@@ -1107,36 +1024,33 @@ class RoutineDelta(unittest.TestCase):
         uids = [entry["uid"] for review in raised for entry in review["body"]["finding_index"]]
         return self.look(2, family, **dict({"mode": "delta", "dispositions": dict.fromkeys(uids, "fixed")}, **more))
 
-    def now(self, *anchors, lines=10, **more):
-        """Tree 2, so many lines after these blind reviews."""
-        spans = {review["body"]["family"]: (review["id"], lines) for review in anchors}
-        return situation(self.history, subject(2), **dict({"delta_spans": spans, "codex_enabled": True}, **more))
+    def now(self, **more):
+        """Tree 2, after whatever was looked at."""
+        return situation(self.history, subject(2), **dict({"codex_enabled": True}, **more))
 
-    def held(self, *anchors, **more):
-        return [hold.code for hold in evaluate(self.now(*anchors, **more)).holds]
+    def held(self, **more):
+        return [hold.code for hold in evaluate(self.now(**more)).holds]
 
     def test_one_clean_run_is_enough(self):
         for family in ("claude", "openai"):
             self.setUp()
             first = self.found(family=family)
             run = self.settle(first, family=family)
-            for lines, expected in ((0, []), (10, []), (11, ["review_missing"]), (400, ["review_missing"])):
-                self.assertEqual(self.held(first, lines=lines), expected, (family, lines))
-            line, found = policy.Lineage(self.now(first)), evaluate(self.now(first))
-            self.assertEqual((found.risk, line.votes("routine"), line.is_settled("routine")), ("routine", (run, None), True), family)
+            line, found = policy.Lineage(self.now()), evaluate(self.now())
+            self.assertEqual((found.risk, found.holds, line.votes("routine"), line.is_settled("routine")), ("routine", [], (run, None), True), family)
             self.assertEqual(line.approvals(), [], "it stands for the vote, and is no blind approval")
-            self.assertIn("first_vote: delta run %s, 10 production lines after the blind review %s" % (run["body"]["run_id"], first["id"]), found.notes)
+            self.assertIn("first_vote: delta run %s, after the blind review %s" % (run["body"]["run_id"], first["id"]), found.notes)
 
     def test_nobody_approves_what_they_wrote(self):
         first = self.found(authors=("claude",))
-        theirs = self.look(1, "openai", authors=("claude",))
+        self.look(1, "openai", authors=("claude",))
         self.settle(first, authors=("claude",))
-        self.assertEqual(self.held(first, theirs), ["review_missing"])
+        self.assertEqual(self.held(), ["review_missing"])
         for alone in ({"host_family": None, "codex_enabled": False}, {"host_family": "claude", "codex_enabled": False}):
-            self.assertEqual(self.held(first, theirs, **alone), ["review_missing"], "also when nobody else can be asked")
+            self.assertEqual(self.held(**alone), ["review_missing"], "also when nobody else can be asked")
         run = self.settle(first, family="openai", authors=("claude",))
-        self.assertEqual(self.held(first, theirs), [])
-        self.assertEqual(policy.Lineage(self.now(first, theirs)).votes("routine"), (run, None))
+        self.assertEqual(self.held(), [])
+        self.assertEqual(policy.Lineage(self.now()).votes("routine"), (run, None))
 
     def test_what_the_run_has_to_be(self):
         for more, fits in (
@@ -1146,36 +1060,21 @@ class RoutineDelta(unittest.TestCase):
             ({"outcome": "invalid"}, False), ({"mode": "guided"}, False), ({"is_dispute": True}, False),
         ):
             self.setUp()
-            first = self.found()
-            self.settle(first, **more)
-            self.assertEqual("review_missing" not in self.held(first), fits, more)
+            self.settle(self.found(), **more)
+            self.assertEqual("review_missing" not in self.held(), fits, more)
 
     def test_what_it_builds_on(self):
-        first = self.found()
-        self.settle(first)
-        for why, spans in (("a binary file or a submodule has changed, so nobody can count it", {}), ("counted from another review", {"claude": ("r-" + "f" * 16, 1)}),
-                           ("counted for another family", {"openai": (first["id"], 1)})):
-            self.assertEqual(self.held(first, delta_spans=spans), ["review_missing"], why)
-        for more in ({"not_checked": (gap("the schema"),)}, {"reviewed_from": oid(900)}, {"source": "host"}, {"mode": "delta"}):
+        for more, fits in (({"not_checked": (gap("the schema"),)}, True), ({"reviewed_from": oid(900)}, False), ({"source": "host"}, False), ({"mode": "delta"}, False)):
             self.setUp()
-            first = self.found(**more)
-            self.settle(first)
-            self.assertIn("review_missing", self.held(first), more)
-
-    def test_a_fix_that_brings_along_what_has_no_lines(self):
-        """A picture among the documents counts for no line, and a submodule for one. Each family goes by its own blind review."""
-        first = self.found()
-        self.settle(first)
-        for families, expected in (((), []), (("openai",), []), (("claude",), ["review_missing"]), (("claude", "openai"), ["review_missing"])):
-            self.assertEqual(self.held(first, lines=2, delta_binaries=frozenset(families)), expected, families)
+            self.settle(self.found(**more))
+            self.assertEqual("review_missing" not in self.held(), fits, more)
 
     def test_a_blind_run_that_ends_later_is_none_to_build_on(self):
-        """It has seen the final tree, and so no line has changed since. What the delta run had to go by is the one before."""
-        first = self.found()
-        self.settle(first)
-        self.assertEqual(self.held(first, lines=11), ["review_missing"])
-        later = self.look(2, outcome="changes_requested")
-        self.assertEqual(self.held(later, lines=0), ["review_missing"], "it wants something, and does not say what")
+        """It has seen the final tree. What the delta run had to go by is the one before."""
+        self.settle(self.found())
+        self.assertEqual(self.held(), [])
+        self.look(2, outcome="changes_requested")
+        self.assertEqual(self.held(), ["review_missing"], "it wants something, and does not say what")
 
     def test_a_blind_run_beside_it_is_none_to_build_on(self):
         """Both are under way at once, and the blind one began first and ends first."""
@@ -1183,8 +1082,8 @@ class RoutineDelta(unittest.TestCase):
         blind, delta = (self.history.start(subject(2), mode=mode) for mode in ("blind", "delta"))
         beside = self.look(2, run_id=blind["id"], outcome="changes_requested")
         self.settle(first, run_id=delta["id"])
-        self.assertEqual(policy.Lineage(self.now(beside, lines=0)).blind_anchor("claude"), beside)
-        self.assertEqual(self.held(beside, lines=0), ["review_missing"])
+        self.assertEqual(policy.Lineage(self.now()).blind_anchor("claude"), beside)
+        self.assertEqual(self.held(), ["review_missing"])
 
     def test_a_redesign_that_any_run_wants_counts(self):
         """One that was told what to look for, or what was found, may see as well that the approach does not do."""
@@ -1194,9 +1093,9 @@ class RoutineDelta(unittest.TestCase):
                 first = self.found()
                 other = self.look(1, mode=mode, outcome=outcome, findings=[finding("R1")])
                 self.settle(first, other)
-                self.assertEqual(self.held(first, lines=2), expected, (mode, outcome))
+                self.assertEqual(self.held(), expected, (mode, outcome))
             self.look(2)
-            self.assertEqual(self.held(first, lines=2), [], "now somebody has seen the new one blindly")
+            self.assertEqual(self.held(), [], "now somebody has seen the new one blindly")
 
     def test_after_a_redesign_somebody_has_to_look_blindly(self):
         for outcome, is_held in (("changes_requested", False), ("redesign_required", True)):
@@ -1204,68 +1103,55 @@ class RoutineDelta(unittest.TestCase):
             first = self.found()
             other = self.history.review(subject(1), source="host", outcome=outcome, findings=[finding("R1")])
             self.settle(first, other)
-            self.assertEqual("review_missing" in self.held(first), is_held, outcome)
+            self.assertEqual("review_missing" in self.held(), is_held, outcome)
         self.look(2)
-        self.assertNotIn("review_missing", self.held(first))
+        self.assertNotIn("review_missing", self.held())
         self.setUp()
-        first = self.found(outcome="redesign_required")
-        self.settle(first)
-        self.assertEqual(self.held(first), ["review_missing"], "its own one, too")
+        self.settle(self.found(outcome="redesign_required"))
+        self.assertEqual(self.held(), ["review_missing"], "its own one, too")
 
     def test_a_second_look_at_the_same_tree_takes_no_redesign_back(self):
         """However it was asked: a blind run that began later and wants only a fix says nothing of the approach that somebody has refused."""
         for who in ({}, {"mode": "guided"}, {"mode": "delta"}, {"source": "host"}):
             self.setUp()
             wanted = self.found(outcome="redesign_required", **who)
-            first = self.found()
-            self.settle(wanted, first)
-            self.assertIn("review_missing", self.held(first, lines=5), who)
+            self.settle(wanted, self.found())
+            self.assertIn("review_missing", self.held(), who)
             self.look(2)
-            self.assertNotIn("review_missing", self.held(first, lines=5), who)
+            self.assertNotIn("review_missing", self.held(), who)
 
-    def test_after_a_second_round_somebody_has_to_look_blindly(self):
-        both = self.found(1), self.found(3)
-        self.settle(*both)
-        self.assertEqual(self.held(both[1], lines=1), ["review_missing"])
-        self.look(2)
-        self.assertEqual(self.held(both[1], lines=1), [])
+    def test_a_second_round_takes_nothing_from_it(self):
+        self.settle(self.found(1), self.found(3))
+        self.assertEqual(self.held(), [])
 
-    def test_a_fix_that_did_not_do_is_a_round_too(self):
-        """On tree 3 nothing new was found, and still that state was held: the delta run there says that the first finding is open."""
-        for said, expected in (("fixed", []), ("open", ["review_missing"])):
-            self.setUp()
-            first = self.found()
-            uid = first["body"]["finding_index"][0]["uid"]
-            self.look(3, mode="delta", dispositions={uid: said}, outcome="changes_requested" if said == "open" else "approved")
-            self.settle(first)
-            self.assertEqual(self.held(first, lines=5), expected, said)
-        self.assertEqual(len(policy.Lineage(self.now(first)).blocking_trees()), 1, "for the cap only what is found anew counts, as before")
-        self.look(2)
-        self.assertEqual(self.held(first, lines=5), [])
+    def test_a_fix_that_did_not_do(self):
+        """On tree 3 nothing new was found, and the delta run there says that the first finding is open. For the cap only what is found anew counts."""
+        first = self.found()
+        self.look(3, mode="delta", dispositions={first["body"]["finding_index"][0]["uid"]: "open"}, outcome="changes_requested")
+        self.settle(first)
+        self.assertEqual((self.held(), len(policy.Lineage(self.now()).blocking_trees())), ([], 1))
 
     def test_it_hides_no_gap_of_a_blind_approval(self):
-        first = self.found()
-        self.settle(first)
+        self.settle(self.found())
         theirs = self.look(2, "openai", not_checkable=("schema.bin",))
-        self.assertEqual(self.held(first), ["coverage_gap"])
-        self.assertEqual(policy.Lineage(self.now(first)).votes("routine"), (theirs, None))
+        self.assertEqual(self.held(), ["coverage_gap"])
+        self.assertEqual(policy.Lineage(self.now()).votes("routine"), (theirs, None))
 
     def test_who_is_asked_for_it(self):
         """Once on a tree, and only while it can still give the vote."""
-        def asked(backend, *anchors, **more):
+        def asked(backend):
             try:
-                return [row["uid"] for row in policy.to_recheck(self.now(*anchors, **more), "cli", backend)]
+                return [row["uid"] for row in policy.to_recheck(self.now(), "cli", backend)]
             except policy.SwarmError as error:
                 self.assertEqual(error.code, "nothing_to_recheck")
                 return None
 
         first = self.found(authors=("claude",))
-        theirs, uid = self.look(1, "openai", authors=("claude",)), first["body"]["finding_index"][0]["uid"]
+        self.look(1, "openai", authors=("claude",))
         self.settle(first, authors=("claude",))
-        self.assertEqual((asked("claude", first, theirs), asked("codex", first, theirs)), (None, [uid]), "it is closed, and the vote is missing")
-        self.assertIsNone(asked("codex", first, theirs, lines=11))
+        self.assertEqual((asked("claude"), asked("codex")), (None, [first["body"]["finding_index"][0]["uid"]]), "it is closed, and the vote is missing")
         self.settle(first, family="openai", authors=("claude",), not_checked=(gap("the schema"),))
-        self.assertEqual((self.held(first, theirs), asked("codex", first, theirs)), (["review_missing"], None), "with a gap it is no vote, and a blind run is next")
+        self.assertEqual((self.held(), asked("codex")), (["review_missing"], None), "with a gap it is no vote, and a blind run is next")
 
 
 class Advice(unittest.TestCase):
@@ -1435,10 +1321,9 @@ class Findings(unittest.TestCase):
         t1, t2 = subject(1), subject(2)
         history.review(t1)  # blind approval at t=1
         uid = history.review(t2, outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
-        # Reverted back to t1; delta on t1 closes t2's finding because t1 != t2
+        self.assertEqual(holds(history, t1), ["open_blocking", "review_missing"], "old pre-rework approval on t1 must not count")
+        # Reverted back to t1; delta on t1 closes t2's finding because t1 != t2, and is the vote now
         history.review(t1, mode="delta", dispositions={uid: "fixed"})
-        self.assertEqual(holds(history, t1), ["review_missing"], "old pre-rework approval on t1 must not count")
-        history.review(t1)  # fresh blind approval after rework
         self.assertEqual(holds(history, t1), [])
 
     def test_delayed_host_import_and_late_older_tree_finding_use_start_time(self):
@@ -1446,11 +1331,10 @@ class Findings(unittest.TestCase):
         history = History()
         t1, t2 = subject(1), subject(2)
         t1_host_start = history.start(t1, source="host")
-        uid = history.review(t2, outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
+        history.review(t2, outcome="changes_requested", findings=[finding()])
         # Import the pre-rework host review of T1 AFTER T2's blocking finding
         history.review(t1, source="host", run_id=t1_host_start["id"])
-        history.review(t1, mode="delta", dispositions={uid: "fixed"})
-        self.assertEqual(holds(history, t1), ["review_missing"])
+        self.assertEqual(holds(history, t1), ["open_blocking", "review_missing"])
         # Conversely, a late import of an old T1 finding does NOT void T2's approval started after T1's review started
         h2 = History()
         old_start = h2.start(t1, source="host")
@@ -2295,8 +2179,6 @@ class Others(unittest.TestCase):
         uids = [history.review(amended(tree), outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"] for tree in (1, 2, 3, 4)]
         settled = dict.fromkeys(uids, "fixed")
         history.review(amended(9), mode="delta", dispositions=settled)
-        self.assertEqual(holds(history, amended(9)), ["review_missing", "rework_cap"])
-        history.review(amended(9))
         self.assertEqual(holds(history, amended(9)), [])
         self.assertIn("rework_cap", holds(history, amended(9), floor=HIGH))
         self.assertIn("rework_cap", holds(history, amended(10)), "the next state is another one")
@@ -2711,6 +2593,16 @@ class Integration(unittest.TestCase):
         self.assertEqual((step["action"], step["reviewer"], step["findings"]), ("run_delta", "claude", uids))
         self.history.review(now, mode="delta", dispositions=dict.fromkeys(uids, "fixed"))
         self.assertEqual(self.state(), (0, [("review_missing", ())]))
+
+    def test_the_blind_review_of_a_lane_is_none_to_build_on(self):
+        """It began from the same merge base, and still nobody has read blindly what the lanes are together."""
+        self.lane(1)
+        now, more = self.merged()
+        about = situation(self.history, now, **more)
+        with self.assertRaises(policy.SwarmError) as caught:
+            policy.to_recheck(about, "cli", "claude")
+        self.assertEqual(caught.exception.code, "nothing_to_recheck")
+        self.assertEqual([(one["reviewer"], one["mode"]) for one in policy.next_actions(about)], [("claude", "blind")])
 
     def test_the_runs_of_lanes_are_not_its_own(self):
         """Neither those of the CLI nor those of every kind together. What is started on the branch itself counts."""
@@ -3150,10 +3042,10 @@ class NextActions(TempCase):
     def test_code_that_has_changed_since_is_looked_at_again(self):
         uid = self.found()
         found = self.plan(subject(2))
-        self.assertEqual(self.names(subject(2)), ["run_delta claude delta", "run_review claude blind", "run_gate"])
+        self.assertEqual(self.names(subject(2)), ["run_delta claude delta", "run_gate"], "that run gives the vote as well")
         self.assertEqual((found[0]["findings"], found[0]["command"]), ([uid], "review --author human --backend claude --delta"))
         self.history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
-        self.assertEqual(self.names(subject(2)), ["run_review claude blind", "run_gate"])
+        self.assertEqual(self.names(subject(2)), ["run_gate"])
 
     def test_two_others_look_again_when_who_raised_it_is_away(self):
         uid = self.history.review(subject(1), family="openai", outcome="changes_requested", findings=[finding()])["body"]["finding_index"][0]["uid"]
@@ -3163,45 +3055,52 @@ class NextActions(TempCase):
         self.assertEqual([one["reviewer"] for one in found], ["codex"])
 
     def test_a_delta_run_that_is_the_vote_too(self):
-        """On high risk little has changed since the blind run of Claude Code, so its delta run settles the finding and gives the first vote."""
+        """On high risk a blind run of Claude Code was there before, so its delta run settles the finding and gives the first vote."""
         self.found()
-        first = self.history.receipts[-1]
-        self.assertEqual(self.names(subject(2), floor=HIGH, delta_spans={"claude": (first["id"], 12)}),
-                         ["run_delta claude delta", "run_review host blind", "run_gate"])
-
-    def test_a_delta_run_is_all_that_a_small_fix_needs_on_routine_risk(self):
-        uid = self.found()
-        anchor = self.history.receipts[-1]["id"]
-        small, more = ({"delta_spans": {"claude": (anchor, lines)}} for lines in (10, 11))
-        self.assertEqual(self.names(subject(2), **small), ["run_delta claude delta", "run_gate"])
-        self.assertEqual(self.names(subject(2), **more), ["run_delta claude delta", "run_review claude blind", "run_gate"])
-        self.history.review(subject(2), mode="delta", dispositions={uid: "fixed"})
-        self.history.gate(subject(2))
-        self.assertEqual(self.plan(subject(2), **small), [{"action": "ready_to_ship"}])
-        self.assertEqual(self.names(subject(2), **more), ["run_review claude blind"])
+        self.assertEqual(self.names(subject(2), floor=HIGH), ["run_delta claude delta", "run_review host blind", "run_gate"])
 
     def test_a_delta_run_by_a_family_that_did_not_write_the_change(self):
         """Claude wrote it and has found something too, and so has to settle that. The vote is for Codex, which has looked at it blindly."""
         codex = dict(SecondDelta.CODEX, authors=("claude",))
         uid = self.found(authors=("claude",))
-        ours = self.history.receipts[-1]["id"]
-        theirs = self.history.review(subject(1), **codex)["id"]
-        known = {"codex_enabled": True, "delta_spans": {"claude": (ours, 3), "openai": (theirs, 3)}}
-        self.assertEqual(self.names(subject(2), **known), ["run_delta claude delta", "run_review codex delta", "run_gate"])
+        self.history.review(subject(1), **codex)
+        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_delta claude delta", "run_review codex delta", "run_gate"])
         self.history.review(subject(2), mode="delta", authors=("claude",), dispositions={uid: "fixed"})
-        self.assertEqual(self.names(subject(2), **known), ["run_review codex delta", "run_gate"], "nothing is open, and its vote is missing")
+        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_review codex delta", "run_gate"], "nothing is open, and its vote is missing")
         self.history.review(subject(2), mode="delta", dispositions={uid: "fixed"}, not_checked=(gap(),), **codex)
-        self.assertEqual(self.names(subject(2), **known), ["run_review codex blind", "run_gate"], "with a gap it was none")
+        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_review codex blind", "run_gate"], "with a gap it was none")
 
     def test_who_has_to_settle_a_finding_gives_the_vote_as_well(self):
-        ours = self.history.review(subject(1))["id"]
-        raised = self.history.review(subject(1), outcome="changes_requested", findings=[finding()], **SecondDelta.CODEX)["id"]
-        known = {"codex_enabled": True, "delta_spans": {"claude": (ours, 3), "openai": (raised, 3)}}
-        self.assertEqual(self.names(subject(2), **known), ["run_delta codex delta", "run_gate"])
+        self.history.review(subject(1))
+        self.history.review(subject(1), outcome="changes_requested", findings=[finding()], **SecondDelta.CODEX)
+        self.assertEqual(self.names(subject(2), codex_enabled=True), ["run_delta codex delta", "run_gate"])
 
-    def test_where_nothing_was_found_there_is_nothing_for_a_delta_run(self):
-        anchor = self.history.review(subject(1))["id"]
-        self.assertEqual(self.names(subject(2), delta_spans={"claude": (anchor, 1)}), ["run_review claude blind", "run_gate"])
+    def both_looked(self):
+        """Claude Code and Codex have approved tree 1 blindly, and tree 2 is of high risk."""
+        self.history = History(is_strict=True)
+        self.history.review(subject(1))
+        self.history.review(subject(1), **SecondDelta.CODEX)
+
+    def test_on_high_risk_each_is_asked_for_the_delta_run_that_is_missing(self):
+        high, second = {"floor": HIGH, "codex_enabled": True}, "run_review codex delta"
+        self.both_looked()
+        self.assertEqual(self.names(subject(2), **high), ["run_review claude delta", second, "run_gate"])
+        self.history.review(subject(2), mode="delta", outcome="timeout")
+        self.assertEqual(self.names(subject(2), **high), ["run_review claude delta", second, "run_gate"], "that was no answer")
+        self.history.review(subject(2), mode="delta")
+        self.assertEqual(self.names(subject(2), **high), [second, "run_gate"], "Claude Code has given its vote")
+        self.history.review(subject(2), outcome="invalid", mode="delta", reasons=("refused_by_model",), **SecondDelta.CODEX)
+        self.assertEqual(self.names(subject(2), **high), ["run_review codex blind", "run_gate"], "who refused is asked for the other kind")
+        self.both_looked()
+        self.history.waive(subject(2), "second_family_missing")
+        self.assertEqual(self.names(subject(2), **high), ["run_review claude blind", "run_gate"], "no delta run does alone here")
+
+    def test_after_a_delta_run_that_was_no_vote_a_blind_one_is_next(self):
+        for more in ({"not_checked": (gap(),)}, {"not_checkable": ("logo.png",)}, {"model": None}, {"outcome": "changes_requested"}):
+            for known, others in (({}, []), ({"floor": HIGH, "codex_enabled": True}, ["run_review codex delta"])):
+                self.both_looked()
+                self.history.review(subject(2), mode="delta", **more)
+                self.assertEqual(self.names(subject(2), **known), ["run_review claude blind", *others, "run_gate"], (more, known))
 
     def test_the_line_is_stopped(self):
         for tree in (1, 2, 3):
@@ -3536,6 +3435,105 @@ class V11Policy(unittest.TestCase):
         self.assertEqual([a["action"] for a in p4], ["resolve_main_broken", "run_gate"])
         self.assertTrue(p4[1]["merged"])
         self.assertEqual(p4[1]["gates"], ["web"])
+
+
+class BlindOnceVoteRule(unittest.TestCase):
+    """Red-Before-Fix contract tests for blind-once + clean-delta vote rule."""
+
+    def test_high_risk_two_blocking_rounds_then_clean_delta_of_each_family_clears(self):
+        history = History()
+        r1 = history.review(subject(1), outcome="changes_requested", findings=[finding("F1")], risk="high")
+        c1 = history.review(subject(1), outcome="changes_requested", findings=[finding("F2")], risk="high", **SecondDelta.CODEX)
+        u1, u2 = r1["body"]["finding_index"][0]["uid"], c1["body"]["finding_index"][0]["uid"]
+        r2 = history.review(subject(2), mode="delta", outcome="changes_requested", dispositions={u1: "fixed"}, findings=[finding("F3")])
+        c2 = history.review(subject(2), mode="delta", outcome="changes_requested", dispositions={u2: "fixed"}, findings=[finding("F4")], **SecondDelta.CODEX)
+        u3, u4 = r2["body"]["finding_index"][0]["uid"], c2["body"]["finding_index"][0]["uid"]
+        history.review(subject(3), mode="delta", dispositions={u3: "fixed"})
+        history.review(subject(3), mode="delta", dispositions={u4: "fixed"}, **SecondDelta.CODEX)
+        history.gate(subject(3))
+        self.assertEqual(holds(history, subject(3), floor=HIGH, gates={"unit": UNIT}), [])
+
+    def test_routine_two_rounds_then_clean_non_author_delta_clears(self):
+        history = History()
+        r1 = history.review(subject(1), outcome="changes_requested", findings=[finding("F1")])
+        u1 = r1["body"]["finding_index"][0]["uid"]
+        r2 = history.review(subject(2), mode="delta", outcome="changes_requested", dispositions={u1: "fixed"}, findings=[finding("F2")])
+        u2 = r2["body"]["finding_index"][0]["uid"]
+        history.review(subject(3), mode="delta", dispositions={u2: "fixed"})
+        history.gate(subject(3))
+        self.assertEqual(holds(history, subject(3), gates={"unit": UNIT}), [])
+
+    def test_anchor_with_material_gap_still_anchors_clean_delta(self):
+        history = History()
+        r1 = history.review(subject(1), outcome="changes_requested", findings=[finding("F1")], not_checked=(gap("schema"),))
+        u1 = r1["body"]["finding_index"][0]["uid"]
+        history.review(subject(2), mode="delta", dispositions={u1: "fixed"})
+        history.gate(subject(2))
+        self.assertEqual(holds(history, subject(2), gates={"unit": UNIT}), [])
+
+    def test_clean_blind_then_gate_only_fix_allows_delta_without_prior_findings(self):
+        history = History()
+        history.review(subject(1))
+        now = situation(history, subject(2), gates={"unit": UNIT})
+        self.assertEqual(policy.to_recheck(now, "cli", "claude"), [])
+        plan = policy.next_actions(now)
+        self.assertEqual((plan[0]["action"], plan[0]["reviewer"], plan[0]["mode"]), ("run_review", "claude", "delta"))
+
+    def test_when_a_delta_run_is_refused_with_nothing_open(self):
+        for name, *looks in (
+            ("nobody has looked",), ("the blind review is of this very tree", (2, {"outcome": "changes_requested"})), ("of a part", (1, {"reviewed_from": oid(900)})),
+            ("another approach was wanted", (1, {}), (1, {"source": "host", "outcome": "redesign_required"})), ("an author", (1, {"authors": ("claude",)})),
+            ("its second one", (1, {}), (2, {"mode": "delta", "not_checked": (gap(),)})), ("a blind vote is there", (1, {}), (2, {"source": "host"})),
+            ("it refused this tree", (1, {}), (2, {"mode": "delta", "outcome": "invalid", "reasons": ("refused_by_model",)})),
+        ):
+            history = History()
+            for tree, look in looks:
+                history.review(subject(tree), **look)
+            for source in ("cli", "host"):
+                with self.assertRaises(policy.SwarmError, msg=(name, source)) as caught:
+                    policy.to_recheck(situation(history, subject(2)), source, "claude")
+                self.assertEqual(caught.exception.code, "nothing_to_recheck", name)
+                self.assertIn("would give no vote here", str(caught.exception))
+
+    def test_which_redesign_voids_an_anchor(self):
+        """R is the run that wants one, and A the blind review of tree 1: each letter stands first for its beginning, and then for its end."""
+        for order, tree, outcome, is_void in (
+            ("RRAA", 3, "redesign_required", False), ("RRAA", 1, "redesign_required", True), ("RARA", 3, "redesign_required", True),
+            ("AARR", 3, "redesign_required", True), ("AARR", 1, "redesign_required", True), ("RARA", 1, "invalid", False), ("AARR", 3, "timeout", False),
+        ):
+            for who in ({}, {"mode": "guided"}, {"mode": "delta"}, {"source": "host"}, SecondDelta.CODEX):
+                history, runs = History(), {}
+                looks = {"R": (subject(tree), dict(who, outcome=outcome, findings=[finding("R1")])), "A": (subject(1), {})}
+                for one in order:
+                    about, look = looks[one]
+                    if one in runs:
+                        history.review(about, run_id=runs[one]["id"], **look)
+                    else:
+                        runs[one] = history.start(about, look.get("source", "cli"), look.get("mode", "blind"))
+                found = policy.Lineage(situation(history, subject(2))).blind_anchor("claude")
+                self.assertEqual(found is None, is_void, (order, tree, outcome, who))
+
+    def test_a_redesign_that_was_let_go_voids_the_anchor_and_no_blind_vote(self):
+        history = History()
+        history.review(subject(1))
+        for tree, more in ((1, {"mode": "delta"}), (2, {})):
+            raised = history.review(subject(tree), source="host", outcome="redesign_required", findings=[finding()])
+            history.architect(subject(tree), mode="rework")
+            history.waive(subject(2), "open_blocking", uids=[raised["body"]["finding_index"][0]["uid"]])
+            self.assertEqual(holds(history, subject(2)), ["review_missing"], tree)
+            history.review(subject(2), **more)
+            self.assertEqual(holds(history, subject(2)), ["review_missing"] if more else [], tree)
+
+    def test_host_redesign_on_tree_1_voids_codex_anchor_for_tree_2(self):
+        history = History()
+        c1 = history.review(subject(1), outcome="changes_requested", findings=[finding("F1")], risk="high", **SecondDelta.CODEX)
+        u1 = c1["body"]["finding_index"][0]["uid"]
+        h1 = history.review(subject(1), source="host", outcome="redesign_required", findings=[finding("F2")])
+        u2 = h1["body"]["finding_index"][0]["uid"]
+        history.review(subject(2), risk="high")
+        history.review(subject(2), mode="delta", dispositions={u1: "fixed", u2: "fixed"}, **SecondDelta.CODEX)
+        history.gate(subject(2))
+        self.assertEqual(holds(history, subject(2), floor=HIGH, gates={"unit": UNIT}), ["second_family_missing"])
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ class Place:
         now.design_links, now.design_cutoff = work_ops.load_designs(self.store, self.repo.root, now.receipts, now.subject)
         now.impl_links = work_ops.load_impl_links(self.store, now.corrupt)
         now.landed_ns = _landed_ns(self.repo, now)
-        _compare(self.repo, now)  # another run may have become the one that counts since the first look
+        _compare(self.repo, now)  # a gate, a waiver or a dispute may have come since the first look
         return now
 
 
@@ -65,26 +65,6 @@ def _landed_ns(repo: gitio.Repo, situation: policy.Situation) -> dict:
     about = [(r, wrote.intersection(change["path"] for change in r["subject"]["changed"])) for r in situation.receipts if wrote and r["subject"]]
     landed = gitio.delivered(repo.root, situation.subject, [r for r, shared in about if shared])
     return {path: r["created_ns"] for r, shared in about if r["id"] in landed for path in shared}  # they stand in the order of their writing
-
-
-def _delta_spans(repo: gitio.Repo, situation: policy.Situation) -> tuple:
-    """({family: (id of the blind review that its delta run may build on, lines changed since)}, the families since whose review a binary file or a
-    submodule has changed, wherever that lies). Production counts, and whatever a rule of risk.py or of the repository names. A family
-    without such a review is in neither, and not in the first when what counts cannot be counted in lines: a submodule is one line wherever
-    it lies. The two trees are compared: an amend may have left nothing else of the old state."""
-    line, found, binaries = policy.Lineage(situation), {}, set()
-    for family in policy.DELTA_EVIDENCE:
-        anchor = line.blind_anchor(family)
-        since = gitio.changes_between(repo.root, anchor["subject"]["head_tree"], situation.subject["head_tree"]) if anchor else None
-        changes = since or ()
-        modules = {c.path for c in changes if gitio.SUBMODULE in (c.old_mode, c.new_mode)}
-        unlined = modules.union(c.path for c in changes if c.binary)
-        counted = {c.path: c.added + c.deleted for c in changes if c.path in modules or risk.is_production(c.path)
-                   or risk.is_ruled(c.path, situation.high_risk_paths)}
-        if since is not None and unlined.isdisjoint(counted):
-            found[family] = anchor["id"], sum(counted.values())
-        binaries |= {family} if unlined else set()
-    return found, frozenset(binaries)
 
 
 def _target_moves(repo: gitio.Repo, situation: policy.Situation) -> dict:
@@ -159,7 +139,6 @@ def _file_blobs(repo: gitio.Repo, situation: policy.Situation) -> dict:
 
 def _compare(repo: gitio.Repo, situation: policy.Situation) -> None:
     """Add what only git can tell of the states that the receipts are about. It holds for the receipts that are known now."""
-    situation.delta_spans, situation.delta_binaries = _delta_spans(repo, situation)
     situation.target_moves = _target_moves(repo, situation)
     situation.merge_diffs, situation.excluded_runs = _merge_diffs(repo, situation)
     situation.file_blobs = _file_blobs(repo, situation)
@@ -225,7 +204,7 @@ def load_situation(repo: gitio.Repo, store: Store, settings: dict, subject: giti
         run_cap=settings["review"]["run_cap"], host_family=host["family"] if host["enabled"] else None,
         codex_enabled=settings["codex"]["enabled"] and proc.find_binary("codex") is not None,
         worktree_id=sha256(os.path.realpath(repo.root).encode("utf-8", "surrogateescape"))[:16] if worktree_id is None else worktree_id,
-        delivered_ids=landed, high_risk_paths=tuple(declared.high_risk_paths), require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
+        delivered_ids=landed, require_architect_for=req_arch, design_links=designs, design_cutoff=cutoff,
         impl_links=links[0], change_stats=stats, new_modules=new_mods,
         non_default_target=(default_ref or "") if default_ref != data["target_ref"] else None,
         recorded_target=recorded_target(repo, data["branch"], loaded.receipts, data["head_sha"]) if data["target_ref"] == usual_target(repo) else None,

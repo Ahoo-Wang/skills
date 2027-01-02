@@ -46,7 +46,7 @@ def _parsers() -> dict:
         add(name, metavar="FILE")
     add("--attach", metavar="FILE", action="append", default=[])
     add("--prompt", metavar="FILE", help="ask for something besides; such a run cannot approve")
-    add("--delta", action="store_true", help="check whether open findings are settled")
+    add("--delta", action="store_true", help="check whether open findings are settled, or look again at a change that this backend has read blind before")
     add("--dispute", action="store_true", help="with --delta, on code that nobody has changed: ask whether the open findings are findings at all. "
         "--attach has to say why they are none")
     add("--max-usd", type=float, metavar="N")

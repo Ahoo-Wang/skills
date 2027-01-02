@@ -63,44 +63,27 @@ class Review(RepoCase):
         self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
         self.assertIn("Prior", self.calls()[-1]["prompt"].title())
         self.assertEqual(self.last()["report"]["prior_dispositions"][0]["uid"], uid)
-        out = self.ok("verify", code=20).out
-        self.assertIn("review_missing: nothing approves this very tree yet", out, "it settles what was found, and approves nothing")
-        self.assertNotIn("open_blocking", out)
-        self.assertEqual(self.ok(*REVIEW).done["outcome"], "approved")
+        self.assertIn("\nnote:   first_vote: delta run ", self.ok("verify").out, "it settles what was found, and is the vote as well")
         self.assertEqual(self.ok("verify").done, {"command": "verify", "outcome": "ok", "retryable": False, "exit": 0, "receipt": None})
 
-    def test_a_small_fix_that_brings_a_picture_along(self):
-        """Nobody has to read a picture, so the delta run approves without a gap. Alone it does for the vote only once the picture is gone, also
-        where an attribute has git count the lines of it."""
-        def known():
-            repo = gitio.open_repo(self.repo)
-            now = review.load_situation(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
-            return now.delta_spans, now.delta_binaries
-
-        self.commit("attributes", {".gitattributes": "*.png diff\n"})
-        self.fake_claude(verdict="changes_requested", findings=[finding(file="src/app.py")])
-        self.ok(*REVIEW, code=10)
-        anchor = self.receipts().of("review")[0]["id"]
-        self.fake_claude()
-        picture = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
-        self.commit("fix", {"src/app.py": "def one():\n    return 3\n", "docs/logo.png": picture})
+    def test_a_fix_that_brings_a_picture_along(self):
+        """Nobody has to read a picture, so the delta run approves without a gap, and that is the vote."""
+        self.ok(*REVIEW)
+        self.commit("fix", {"docs/logo.png": b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"})
         ran = self.ok(*REVIEW, "--delta", "--json")
         self.assertEqual((ran.done["outcome"], ran.result()["coverage_gaps"]), ("approved", 0))
-        self.assertEqual(known(), ({"claude": (anchor, 2)}, {"claude"}))
-        found = self.ok("verify", "--json", code=20).result()
-        self.assertEqual((found["risk"], [hold["code"] for hold in found["holds"]]), ("routine", ["review_missing"]))
-        self.assertEqual([(one["action"], one.get("mode")) for one in found["next_actions"]], [("run_review", "blind")])
+        self.ok("verify")
 
-        jpeg = b"\xff\xd8\xff\xfe" + b"A" * 9000 + b"\xff\xd9"
-        self.commit("fix", {"docs/logo.png": None, "assets/photo.jpg": jpeg}, amend=True)
-        self.assertEqual(known(), ({"claude": (anchor, 2)}, {"claude"}))
-        self.assertEqual(self.swarm(*REVIEW, "--delta").error, "nothing_to_recheck")
-        self.assertEqual([hold["code"] for hold in self.ok("verify", "--json", code=20).result()["holds"]], ["review_missing"])
-
-        self.commit("fix", {"assets/photo.jpg": None}, amend=True)
+    def test_a_fix_for_a_gate_alone(self):
+        """Nothing was ever found, so there is no prior.json, and no finding that an answer could name."""
+        self.ok(*REVIEW)
+        self.commit("fix", {"src/app.py": "def one():\n    return 3\n"})
+        [step] = self.ok("verify", "--json", code=20).result()["next_actions"]
+        self.assertEqual((step["action"], step["reviewer"], step["mode"]), ("run_review", "claude", "delta"))
         self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
-        self.assertEqual(known(), ({"claude": (anchor, 2)}, frozenset()))
-        self.assertIn("\nnote:   first_vote: delta run ", self.ok("verify").out)
+        self.assertEqual((self.receipts().of("started")[-1]["body"]["prior_uids"], self.last()["report"]["prior_dispositions"]), ([], []))
+        self.ok("verify")
+        self.assertRaisesCode("schema_invalid", review.settle, report(dispositions={"f-" + "0" * 12: "fixed"}), "s-1", (), {"src/a.py"})
 
     def test_what_is_written_down(self):
         self.trust()
@@ -191,8 +174,10 @@ class Review(RepoCase):
         self.assertIn("[medium, suspected] src/app.py:1 It breaks", ran.out)
         self.assertIn("\nnote:   advisory: medium, suspected: src/app.py:1 It breaks\n", self.ok("verify").out)
         self.commit("more", {"b.txt": "b\n"})
-        self.assertEqual(self.ok(*REVIEW, "--delta", code=64).error, "nothing_to_recheck", "nobody has to settle it")
-        self.assertIn("advisory: medium, suspected", self.ok("verify", code=20).out, "the file is as it was")
+        self.fake_claude()
+        self.ok(*REVIEW, "--delta")
+        self.assertEqual(self.receipts().of("started")[-1]["body"]["prior_uids"], [], "nobody has to settle it")
+        self.assertIn("advisory: medium, suspected", self.ok("verify").out, "the file is as it was")
         self.commit("other", {"src/app.py": "def one():\n    return 4\n"})
         self.assertNotIn("advisory", self.ok("verify", code=20).out)
         self.fake_claude(verdict="changes_requested")
@@ -374,7 +359,7 @@ class Review(RepoCase):
 
 
 class Delta(RepoCase):
-    """On high risk a delta run does for another blind one of the CLI, as long as little has changed since the last of these."""
+    """On high risk a delta run does for another blind one of the CLI, however much has changed since the last of these."""
 
     base_files = dict(RepoCase.base_files, **GATES)
     change = {".github/workflows/ci.yml": "on: push\n", "src/app.py": "def one():\n    return 2\n"}
@@ -400,26 +385,6 @@ class Delta(RepoCase):
         said = report(token=index["view_token"], files=[change["path"] for change in index["changed"]])
         self.ok("review", "--import-host-report", self.put("report.json", json.dumps(said)), "--host-model", "Gemini Carbon (High)")
 
-    def mend(self, lines, path="src/b.py"):
-        """A finding, the fix of so many lines that count, all but two of them in one file, and what everybody says to that."""
-        self.finds()
-        self.commit("fix", dict(self.fix, **{path: "b = 1\n" * (lines - 2)}))
-        self.assertEqual(self.ok(*REVIEW, "--delta").done["outcome"], "approved")
-        self.host()
-        self.ok("gate")
-
-    def span(self, ledger=None):
-        """What is known about the lines since the blind review that a delta run of Claude Code would build on."""
-        repo = gitio.open_repo(self.repo)
-        spans = review.load_situation(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None), ledger=ledger).delta_spans
-        self.assertLessEqual(set(spans), {"claude"}, "nobody else has looked")
-        return spans.get("claude")
-
-    def blind(self):
-        """A blind run of the CLI, and the id of its review."""
-        self.ok(*REVIEW)
-        return self.receipts().of("review")[-1]["id"]
-
     def test_the_whole_way_with_one_run_of_the_cli_for_each_round(self):
         self.finds()
         self.commit("fix", self.fix)
@@ -432,7 +397,7 @@ class Delta(RepoCase):
         ran = self.ok("verify")
         anchor, delta = (one for one in self.receipts().of("review") if one["body"]["source"] == "cli")
         self.assertIn("risk:   high", ran.out)
-        self.assertIn("\nnote:   first_vote: delta run %s, 2 production lines after the blind review %s\n" % (delta["body"]["run_id"], anchor["id"]), ran.out)
+        self.assertIn("\nnote:   first_vote: delta run %s, after the blind review %s\n" % (delta["body"]["run_id"], anchor["id"]), ran.out)
         self.assertEqual(self.ok("status", "--json").result()["worktrees"][0]["holds"], [], "whoever asks gets the same answer")
         # What the run was asked is told by its receipt, or it would settle the old findings and no more. So are the rules it closes them by.
         asked = {run["id"]: run["body"]["input_sha256"] for run in self.receipts().of("started")}
@@ -441,24 +406,13 @@ class Delta(RepoCase):
         rules = {CLOSING_RULES: base.sha256(CLOSING_RULES.encode())}
         self.assertEqual([asked[one["body"]["run_id"]] for one in (anchor, delta)], [{}, dict(rules, **{"prompt/delta.md": words})])
 
-    def test_as_many_lines_as_may_have_changed(self):
-        self.mend(400)
-        self.assertIn(", 400 production lines after the blind review", self.ok("verify").out)
-
-    def test_and_one_more(self):
-        self.mend(401)
-        self.assertIn("1 holds: review_missing", self.ok("verify", code=20).err)
-        self.blind()
-        self.assertNotIn("first_vote", self.ok("verify").out)
-
-    def test_as_many_lines_of_a_skill(self):
-        """It is Markdown, and an agent does what it says."""
-        self.mend(400, "skills/x/SKILL.md")
-        self.assertIn(", 400 production lines after the blind review", self.ok("verify").out)
-
-    def test_and_one_more_line_of_a_skill(self):
-        self.mend(401, "skills/x/SKILL.md")
-        self.assertIn("1 holds: review_missing", self.ok("verify", code=20).err)
+    def test_a_fix_of_any_size(self):
+        self.finds()
+        self.commit("fix", dict(self.fix, **{"src/b.py": "b = 1\n" * 399, "skills/x/SKILL.md": "w\n" * 401}))
+        self.ok(*REVIEW, "--delta")
+        self.host()
+        self.ok("gate")
+        self.assertIn("\nnote:   first_vote: delta run ", self.ok("verify").out)
 
     def test_a_delta_run_and_a_blind_one_side_by_side(self):
         """They ask for different things. Two of a kind would be the same run twice."""
@@ -475,78 +429,18 @@ class Delta(RepoCase):
         self.ok("gate")
         self.assertIn("first_vote: delta run", self.ok("verify").out, "a run that came to nothing is not what it builds on")
 
-    def test_which_lines_are_counted(self):
-        anchor = self.blind()
-        self.assertEqual(self.span(), (anchor, 0))
-        self.commit("words", {"docs/a.md": "b\n" * 900, "src/test_app.py": "x = 1\n" * 900, "logo.png": b"\x89PNG\0"})
-        self.assertEqual(self.span(), (anchor, 0), "neither documents nor tests nor a picture")
-        self.commit("code", {"src/b.py": "b = 1\n" * 10})
-        self.assertEqual(self.span(), (anchor, 10))
-        self.commit("amended", self.fix, amend=True, GIT_COMMITTER_DATE="2026-02-02T03:04:05Z")
-        self.assertEqual(self.span(), (anchor, 12), "what was added and what was deleted")
-        self.commit("back", {"src/b.py": None, "src/app.py": self.change["src/app.py"]})
-        self.assertEqual(self.span(), (anchor, 0), "the two states are compared, and not the way between them")
-
-    def test_what_a_rule_names_is_counted_too(self):
-        """Whatever kind of file it is: such a file alone makes a change one of high risk."""
-        anchor = self.blind()
-        self.commit("skill", {"skills/x/SKILL.md": "w\n" * 10, "docs/b.md": "w\n" * 900})
-        self.assertEqual(self.span(), (anchor, 10))
-        self.commit("agent", {"tests/agents/critic.md": "w\n" * 5, "tests/critic.md": "w\n" * 900})
-        self.assertEqual(self.span(), (anchor, 15), "also below tests/")
-        self.commit("picture", {"schemas/shape.png": b"\x89PNG\0"})
-        self.assertIsNone(self.span(), "a picture has no lines, and here it would have to be counted")
-
-    def test_what_the_repository_names_is_counted_too(self):
-        """A document or a test in high_risk_paths of the target. Two delta runs do without a blind one up to policy.SMALL_REWORK lines, so
-        what is left out here would go unseen."""
-        def named(*globs):
-            self.on_target({".cofleet.json": json.dumps(dict(json.loads(GATES[".cofleet.json"]), high_risk_paths=globs))})
-
-        anchor = self.blind()
-        self.commit("words", {"AGENTS.md": "w\n" * 4, "tests/Shape/test_a.py": "x = 1\n" * 6, "docs/b.md": "w\n" * 900})
-        self.assertEqual(self.span(), (anchor, 0), "nobody has named them")
-        named("AGENTS.md")
-        self.assertEqual(self.span(), (anchor, 4))
-        named("AGENTS.md", "tests/shape/**")
-        self.assertEqual(self.span(), (anchor, policy.SMALL_REWORK))
-        self.commit("one more", {"AGENTS.md": "w\n" * 5})
-        self.assertEqual(self.span(), (anchor, policy.SMALL_REWORK + 1))
-        self.commit("elsewhere", {"docs/logo.png": b"\x89PNG\0"})
-        self.assertEqual(self.span(), (anchor, policy.SMALL_REWORK + 1), "a picture that nobody has named")
-        self.commit("picture", {"tests/Shape/logo.png": b"\x89PNG\0"})
-        self.assertIsNone(self.span(), "it has no lines, so this is no small rework, and none of 400 lines either")
-
-    def test_what_nobody_can_count_in_lines(self):
-        self.assertIsNone(self.span(), "there is no blind review yet")
-        anchor, reviewed = self.blind(), self.git("rev-parse", "HEAD")
-        self.commit("tool", {"src/tool.bin": b"\0"})
-        self.assertIsNone(self.span(), "a binary file that is no picture")
-        self.git("reset", "-q", "--hard", reviewed)
-        self.git("update-index", "--add", "--cacheinfo", "160000,%s,vendor/lib" % reviewed)
-        self.git("commit", "-q", "-m", "module")
-        self.assertIsNone(self.span(), "a submodule, which is one line however much is new in it")
-        self.git("reset", "-q", "--hard", reviewed)
-        ledger = self.receipts()
-        self.assertEqual(self.span(ledger), (anchor, 0))
-        next(one for one in ledger.receipts if one["id"] == anchor)["subject"]["head_tree"] = "0" * 39 + "1"
-        self.assertIsNone(self.span(ledger), "a state whose objects are gone")
-
     def test_a_rebase_wants_a_blind_run(self):
-        anchor = self.blind()
-        self.on_target({"other.txt": "o\n"})
-        self.assertEqual(self.span(), (anchor, 0), "the target alone has moved")
-        self.git("rebase", "-q", "origin/main")
-        self.assertIsNone(self.span())
+        """The target alone may move: what the blind review has read is the same then."""
+        def step():
+            return next((one["action"], one["mode"]) for one in self.ok("verify", "--json", code=20).result()["next_actions"] if one.get("reviewer") == "claude")
 
-    def test_another_run_has_become_the_one_that_counts_since_the_first_look(self):
-        anchor, repo = self.blind(), gitio.open_repo(self.repo)
-        self.commit("code", {"src/b.py": "b = 1\n" * 10})
-        place = review.Place(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
-        place.situation = review.load_situation(place.repo, place.store, place.config, place.subject)
-        self.assertEqual(place.situation.delta_spans, {"claude": (anchor, 10)})
-        later = self.blind()
-        self.assertEqual(place.learn(place.store.load()).delta_spans, {"claude": (later, 0)})
+        self.ok(*REVIEW)
+        self.commit("fix", self.fix)
+        self.on_target({"other.txt": "o\n"})
+        self.assertEqual(step(), ("run_review", "delta"))
+        self.git("rebase", "-q", "origin/main")
+        self.assertEqual(step(), ("run_review", "blind"))
+        self.assertEqual(self.ok(*REVIEW, "--delta", code=64).error, "nothing_to_recheck")
 
 
 class Dispute(RepoCase):

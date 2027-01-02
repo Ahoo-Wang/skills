@@ -90,8 +90,8 @@ deleted rule or the receipts proving what breaks without it.
    has landed. The next review writes `claude` into its receipt, so that the
    commits tell it from then on. `routine` risk needs one blind vote of a family
    that wrote nothing, or two distinct families when no such family can be
-   reached. After a fix of up to 10 lines one clean CLI delta of a non-author
-   family that had looked blindly is that vote.
+   reached. Once a non-author family has read the change blind, its clean CLI
+   delta is that vote.
    `high` risk needs Claude's blind CLI vote and a second family; one that wrote
    a part counts there only when no other can be reached, noted as
    `independence: session_only`. When Claude refused the tree
@@ -117,19 +117,16 @@ deleted rule or the receipts proving what breaks without it.
    by the former; `other` closes nothing. A review whose blocking findings are
    all waived on the same tree counts as an approval. An unsound review
    (`REVIEW_UNSOUND`: a material `not_checked`, or the finding's own file in
-   `not_checkable`) closes no `critical`/`high` finding and is no delta anchor;
-   only snapshot `not_checkable` files hold with `coverage_gap`, while
-   reviewer-declared `not_checked` (`material: true`) surfaces emit a
-   `not_checked_material` note. Delta runs carry the marker
+   `not_checkable`) closes no `critical`/`high` finding; only snapshot
+   `not_checkable` files hold with `coverage_gap`, while reviewer-declared
+   `not_checked` (`material: true`) surfaces emit a `not_checked_material`
+   note. Delta runs carry the marker
    `policy/closing-v2` in `input_sha256`; receipts without it keep the older
    rules and their order of writing, so lanes survive an upgrade mid-flight.
-   **Rework:** two deltas on `high` risk, or one on `routine`, do only up to 10
-   production or risk-ruled lines (`high_risk_paths` too) since each anchor;
-   otherwise one vote is a fresh whole blind one. After `redesign_required` or
-   a second blocking round it always is, on `high` risk by the CLI. For the lone
-   delta on `routine` a redesign that any run ever asked for counts, a state
-   where a delta left a finding open is a round too, and a binary file is told by
-   its bytes.
+   **Rework:** each CLI family reads the change blind once, and then votes by
+   clean deltas, whatever the size or the number of the fixes. Only a redesign
+   that any run asks for, or a moved merge base, asks for a blind one again; a
+   merged lane's blind review never counts for the branch that merged it.
    Anti-churn rules, which the prompts and the critic ask of every reviewer: a
    blocker cites the invariant that it breaks; always-blocking redlines (data
    loss/corruption, security/auth/isolation/secret/concurrency bugs,

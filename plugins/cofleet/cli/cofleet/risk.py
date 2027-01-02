@@ -141,11 +141,9 @@ def broad_contract(allowed_paths: Iterable[str]) -> list:
     return found + (["the contract opens all of %s; name what the task needs below it" % ", ".join(whole[:5])] if whole else [])
 
 
-def is_ruled(path: str, extra_globs: Iterable[str] = ()) -> bool:
-    """Whether a rule names this path, or one of the globs of the repository, also of a document or a test: a skill is Markdown, and an agent
-    does what it says."""
-    lower = path.lower()
-    return any(rule.search(lower) for _, rule in RULES) or any(glob_regex(glob).search(path) for glob in extra_globs)
+def is_ruled(path: str) -> bool:
+    """Whether a rule names this path, also that of a document or a test: a skill is Markdown, and an agent does what it says."""
+    return any(rule.search(path.lower()) for _, rule in RULES)
 
 
 def is_prose(path: str) -> bool:

@@ -4,12 +4,11 @@ import os
 import shutil
 import unittest
 
-from _support import CONFIG, HERE, REASON, REPO_ID, RepoCase, environment, finding
+from _support import CONFIG, HERE, REASON, RepoCase, environment, finding
 
-from cofleet import backends, config, gitio, policy, review
+from cofleet import backends, policy
 from cofleet.backends import RunRequest, ViewChange, ViewIndex, claude as _claude  # noqa: F401
 from cofleet.backends.codex_app_server import CodexAppServerBackend, child_env
-from cofleet.receipts import Store
 
 FAKE_CODEX = os.path.join(HERE, "fake_codex.py")
 CODEX_REVIEW = ("review", "--author", "gemini", "--backend", "codex")
@@ -445,7 +444,7 @@ class CodexEndToEnd(CodexCase):
 
 
 class CodexDelta(CodexCase):
-    """On high risk a delta run of Codex does for its next blind one, as long as little has changed since the last of these."""
+    """On high risk a delta run of Codex does for its next blind one, however much has changed since the last of these."""
 
     base_files = dict(RepoCase.base_files, **{".cofleet.json": '{"schema_version":1,"gates":{"unit":{"argv":["true"]}}}'})
     change = {".github/workflows/ci.yml": "on: push\n", "src/app.py": "def one():\n    return 2\n"}
@@ -461,7 +460,7 @@ class CodexDelta(CodexCase):
         return self.receipts().of("review")[-1]
 
     def note(self, slot, delta, anchor):
-        return "\nnote:   %s: delta run %s, 2 production lines after the blind review %s\n" % (slot, delta["body"]["run_id"], anchor["id"])
+        return "\nnote:   %s: delta run %s, after the blind review %s\n" % (slot, delta["body"]["run_id"], anchor["id"])
 
     def settled_by_claude(self):
         """Claude Code finds something and Codex nothing. After the fix a delta run of Claude Code says that it is gone."""
@@ -540,20 +539,6 @@ class CodexDelta(CodexCase):
         out = self.ok("verify").out
         self.assertIn("\nnote:   first_vote: delta run ", out, "its blind run is the second vote")
         self.assertNotIn("second_vote: ", out)
-
-    def test_the_lines_are_counted_for_each_of_them(self):
-        """And once more when a run is let in: another one may have become the one that counts since the first look."""
-        ids = []
-        for review_by in (CLAUDE_REVIEW, CODEX_REVIEW):
-            self.ok(*review_by)
-            ids.append(self.last()["id"])
-        self.commit("code", {"src/b.py": "b = 1\n" * 10})
-        repo = gitio.open_repo(self.repo)
-        place = review.Place(repo, Store(REPO_ID), config.load_user_config(), gitio.load_subject(repo, None))
-        place.situation = review.load_situation(place.repo, place.store, place.config, place.subject)
-        self.assertEqual(place.situation.delta_spans, {"claude": (ids[0], 10), "openai": (ids[1], 10)})
-        self.ok(*CODEX_REVIEW)
-        self.assertEqual(place.learn(place.store.load()).delta_spans, {"claude": (ids[0], 10), "openai": (self.last()["id"], 0)})
 
 
 if __name__ == "__main__":

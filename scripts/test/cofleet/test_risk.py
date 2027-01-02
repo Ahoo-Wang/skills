@@ -26,7 +26,6 @@ class Rules(unittest.TestCase):
         for glob, path in (("src/ΧΡΗΣ*.py", "src/ΧΡΗΣΤΗΣ.py"), ("src/χρης*.py", "src/ΧΡΗΣΤΗΣ.py"), ("src/?.py", "src/İ.py"),
                            ("src/stra?e.py", "src/STRAßE.py"), ("SRC/*.PY", "src/a.py")):
             self.assertEqual(reasons(change(path), globs=[glob]), {"repo_rule"}, (glob, path))
-            self.assertTrue(is_ruled(path, (glob,)), (glob, path))
         self.assertEqual(reasons(change("src/strasse.py"), globs=["src/straße.py"]), set(), "each letter stands for one")
 
     def test_each_rule_has_what_it_catches_and_what_it_leaves(self):
@@ -82,16 +81,13 @@ class Rules(unittest.TestCase):
             self.assertEqual(diff_risk_floor([change(path)]), ("routine", []), path)
 
     def test_what_a_rule_names_whatever_kind_of_file_it_is(self):
-        """A delta run counts the lines of these too, also where they are no production: a skill is a document, and tells an agent what to do."""
+        """Also where they are no production: a skill is a document, and tells an agent what to do."""
         for path, production in (("skills/a/SKILL.md", False), ("Agents/Critic.md", False), ("skills/a/prompts/x.md", False), ("tests/hooks/pre.py", False),
                                  (".github/workflows/ci.yml", True), ("Package.json", True), ("yarn.lock", True), ("env/prod.TF", True), ("CODEOWNERS", True)):
             self.assertEqual((is_ruled(path), is_production(path)), (True, production), path)
         # What is risky for another reason is no matter of a rule: its words, the name of its settings, or what the repository says.
         for path in ("docs/a.md", "README.md", "src/a.py", "test/a.py", "src/auth.ts", "config/security.yml", "logo.png", "skills/a/notes.md"):
             self.assertFalse(is_ruled(path), path)
-        # What the repository says counts only for whoever asks with its globs, in letters of either size.
-        for path, named in (("AGENTS.md", True), ("docs/API/a.md", True), ("docs/a.md", False), ("pkg/AGENTS.md", False), ("skills/a/SKILL.md", True)):
-            self.assertEqual(is_ruled(path, ("agents.md", "docs/api/**")), named, path)
 
     def test_what_only_people_read(self):
         for path in ("README.md", "docs/a.md", "docs/a.rst", "NOTES.TXT", "docs/a.adoc", "test/notes.md", "skills/a/notes.md"):

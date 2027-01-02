@@ -298,14 +298,6 @@ def risk_changes(repo: Repo, subject: Subject) -> list:
     return _counted(repo.root, subject.raw, subject.base, subject.head)
 
 
-def changes_between(root: str, base: str, head: str) -> list | None:
-    """What differs between two commits or trees, as risk.py looks at it, or None when git cannot tell, as without their objects."""
-    try:
-        return _counted(root, _parse_raw(_raw(root, base, head)), base, head)
-    except SwarmError:
-        return None
-
-
 def differing(root: str, one: str, other: str, extra: dict | None = None) -> frozenset | None:
     """The paths in which two commits or trees differ, both names of what is renamed, or None when git cannot tell. No file is read for it."""
     flags = ("-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none")

@@ -187,5 +187,12 @@
     "change": "owner",
     "why": "Remove obsolete medium dispute table row (dispute_session_only) and the obsolete third-patch medium convention from cross-review/SKILL.md now that medium findings are advisory and never block. Rules removed on purpose: medium dispute settlement prose and the third-patch medium convention, both unreachable since PR #88/#89.",
     "shown": "https://github.com/Ahoo-Wang/skills/pull/92"
+  },
+  {
+    "date": "2027-01-02",
+    "skill": "85e75a0c0d0c",
+    "change": "owner",
+    "why": "Simplify cross-review vote eligibility to independent blind review once per change per required family followed by clean CLI --delta votes (design a-feacb0959935b231): keep delta strictness unchanged, filter merged sub-lanes out of blind anchors, void anchors only on redesign_required or a moved merge_base, and allow CLI --delta with no prior findings (for example after a gate-only fix) via shared awaits_delta eligibility. Rules removed on purpose: the 10-line and 400-line delta vote limits, the second-round delta vote cap, the binary-file delta vote limit, disqualifying a blind anchor for a first-review gap, and refusing --delta when nothing is open and a family awaits its delta vote.",
+    "shown": "https://github.com/Ahoo-Wang/skills/pull/95"
   }
 ]
